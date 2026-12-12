@@ -4,7 +4,7 @@
 
 DSLeaf is an e-reader for the Nintendo DS that reads EPUB and plain text books from the SD card of a flashcart. It is written in C with devkitARM and libnds. It works on a normal dual-screen DS or DS Lite and on a single-screen Game Boy Macro, including builds that have no touchscreen and no X/Y buttons.
 
-**Version 1.0.0.** Everything below works and has been used on real hardware: a DS Lite and a self-made Game Boy Macro (no touchscreen, no X/Y buttons), both with an Ace3ds X flashcart. Other flashcarts have not been tried yet; it should run on any card that supports DLDI. It also runs in the melonDS emulator.
+**Version 1.0.0.** Everything below works and has been used on real hardware: a DS Lite and a self-made Game Boy Macro (no touchscreen, no X/Y buttons), both with an Ace3ds X flashcart, and it also works on a DSpico. Other flashcarts have not been tried yet; it should run on any card that supports DLDI. It also runs in the melonDS emulator.
 
 ## Features
 
