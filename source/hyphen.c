@@ -23,15 +23,32 @@ static const char *find_exception(const char *word, int n) {
 	return NULL;
 }
 
-// The children of the root of the trie by letter (index 0 is the dot, 1 to 26 are a to z), 0 for none. Made on first use.
+// The children of the root of the trie by letter (index 0 is the dot, 1 to 26 are a to z), 0 for none, and the
+// children of those by their two letters: the first two levels have a child for most letters, which were searched one
+// by one (the second level was most of the time of hyphen_points, decision 120). Made on first use.
 static uint16_t root_child[27];
+static uint16_t second_child[27][27];
 static bool root_ready;
+
+// The index of a character in the tables, -1 for one that is not the dot or a letter.
+static int letter_index(uint8_t c) {
+	if (c == '.') return 0;
+	if (c >= 'a' && c <= 'z') return c - 'a' + 1;
+	return -1;
+}
 
 static void build_root(void) {
 	for (int child = hyph_first[0]; child < hyph_first[1]; child++) {
-		uint8_t c = hyph_char[child];
-		if (c == '.') root_child[0] = (uint16_t)child;
-		else if (c >= 'a' && c <= 'z') root_child[c - 'a' + 1] = (uint16_t)child;
+		int i = letter_index(hyph_char[child]);
+		if (i >= 0) root_child[i] = (uint16_t)child;
+	}
+	for (int i = 0; i < 27; i++) {
+		int node = root_child[i];
+		if (node == 0) continue;
+		for (int child = hyph_first[node]; child < hyph_first[node + 1]; child++) {
+			int k = letter_index(hyph_char[child]);
+			if (k >= 0) second_child[i][k] = (uint16_t)child;
+		}
 	}
 	root_ready = true;
 }
@@ -70,13 +87,17 @@ int hyphen_points(const char *word, int n, bool points[HYPHEN_WORD_MAX + 1]) {
 	// binary search of the whole list for every length before, most of the time of laying out a page (decision 114).
 	if (!root_ready) build_root();
 	for (int start = 0; start < total; start++) {
-		int node = 0;
+		int node = 0, first = 0;
 		for (int depth = 1; start + depth <= total; depth++) {
 			uint8_t c = (uint8_t)key[start + depth - 1];
-			int child;
+			int child, i;
 			if (node == 0) { // the root has a child for nearly every letter: looked up, not searched
-				if (c != '.' && (c < 'a' || c > 'z')) break; // not a letter: no pattern has it
-				child = root_child[c == '.' ? 0 : c - 'a' + 1];
+				first = letter_index(c);
+				if (first < 0) break; // not a letter: no pattern has it
+				child = root_child[first];
+				if (child == 0) break;
+			} else if (depth == 2 && (i = letter_index(c)) >= 0) { // the same for its children
+				child = second_child[first][i];
 				if (child == 0) break;
 			} else {
 				int end = hyph_first[node + 1];

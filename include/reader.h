@@ -56,6 +56,8 @@ typedef struct {
 	int lead_for;                   // the chapter (plus 1, 0 for none) whose following chapter was looked at for a picture
 	bool lead_found;                // at its start (reader_next_picture, decision 115), and that picture
 	CtImage lead;
+	bool lead2_found;               // when that chapter is only that picture: the picture the chapter after it starts
+	CtImage lead2;                  // with, if any (decision 121)
 } Reader;
 
 // Page size for a font: the grid minus `margin` columns on each side, and minus
@@ -71,6 +73,17 @@ void reader_geometry(const Font *font, int margin, bool rotated, int *cols, int 
 // it failed.
 EpubResult reader_open(Reader *r, const char *path, int chapter, uint32_t offset, int cols, int rows,
                        int per_view, const LayoutStyle *style);
+
+// Gives saved page counts (pagecache.h) to a book being opened: called by reader_open_saved once the book's chapters
+// and layout are known (r->book, r->cols, r->rows, r->style), before any chapter is read. It calls
+// reader_import_pages, or does nothing.
+typedef void (*ReaderSavedPagesFn)(Reader *r, void *user);
+
+// reader_open, with saved page counts taken before the chapters without text are looked for: the counts say which
+// chapters have none, so a book that was counted before opens without reading the start of any chapter but the one
+// shown (decision 120). `saved` may be NULL.
+EpubResult reader_open_saved(Reader *r, const char *path, int chapter, uint32_t offset, int cols, int rows,
+                             int per_view, const LayoutStyle *style, ReaderSavedPagesFn saved, void *user);
 void reader_close(Reader *r);
 
 // Page forward or back by one view (one page, or two when both screens are
@@ -187,10 +200,14 @@ int reader_export_pages(const Reader *r, uint16_t *out, int cap);
 // Takes saved counts (for the same layout) for the chapters that are not known yet. Returns how many were taken.
 int reader_import_pages(Reader *r, const uint16_t *pages, int count);
 
-// The next picture that gets a page after the pages shown: in the part of the chapter that is in memory, or, when the
-// last page of the chapter is shown, the picture the following chapter starts with. NULL if there is none. It is
-// decoded ahead of time while the reader is idle (picture_prefetch, decision 115). Looking at the following chapter
-// reads its first bytes, once for each chapter (the answer is kept).
+// The next pictures that get a page after the pages shown, in the order they come up, at most `max` (into `out`):
+// the ones in the part of the chapter that is in memory, then, once the chapter is in memory to its end, the picture
+// the following chapter starts with, and when that chapter is only that picture, the one the chapter after it starts
+// with. They are decoded ahead of time while the reader is idle (picture_prefetch, decisions 115 and 121). Looking at
+// the following chapters reads their first bytes, once for each chapter (the answer is kept). Returns how many.
+int reader_next_pictures(Reader *r, const CtImage **out, int max);
+
+// The first of reader_next_pictures, NULL if there is none.
 const CtImage *reader_next_picture(Reader *r);
 
 // ---- Drawing (reader_view.c, needs the DS) ----

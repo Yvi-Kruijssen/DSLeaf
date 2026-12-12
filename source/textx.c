@@ -5,27 +5,92 @@
 #include <string.h>
 #include <strings.h>
 
-static const char *const void_names[] = {
-	"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-	"source", "track", "wbr", "command", "keygen",
+// What a tag name is, worked out once for each tag (decision 120): the bits below, and for a block its kind and
+// heading level. It was some 35 case-insensitive comparisons with the lists of names for every tag, about a tenth of
+// the time of counting the pages of a book on the DS.
+#define TAG_VOID  0x01  // never has contents: area, base, br, col, embed, hr, img, input, link, meta, param, source, ...
+#define TAG_SKIP  0x02  // contents are left out, and the element is a break in the text: head, style, script, svg, ...
+#define TAG_BLOCK 0x04  // starts a block of the kind in TAG_KIND
+#define TAG_BR    0x08
+#define TAG_IMG   0x10
+#define TAG_HR    0x20
+#define TAG_CELL  0x40  // td, th
+#define TAG_IMAGE 0x80  // <image>, the picture inside an SVG
+#define TAG_KIND(info) ((BlockKind)(((info) >> 8) & 15))
+#define TAG_LEVEL(info) ((int)(((info) >> 12) & 15))
+#define BLK(kind, level) (TAG_BLOCK | ((kind) << 8) | ((level) << 12))
+
+typedef struct {
+	const char *name; // lower case
+	uint16_t info;
+} TagName;
+
+// Sorted by the first letter (tag_info looks from the first entry with the name's first letter).
+static const TagName tag_names[] = {
+	{ "address", BLK(BLOCK_PARAGRAPH, 0) }, { "area", TAG_VOID }, { "article", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "aside", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "base", TAG_VOID }, { "blockquote", BLK(BLOCK_QUOTE, 0) }, { "body", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "br", TAG_VOID | TAG_BR },
+	{ "caption", BLK(BLOCK_PARAGRAPH, 0) }, { "center", BLK(BLOCK_PARAGRAPH, 0) }, { "col", TAG_VOID },
+	{ "command", TAG_VOID },
+	{ "dd", BLK(BLOCK_PARAGRAPH, 0) }, { "details", BLK(BLOCK_PARAGRAPH, 0) }, { "div", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "dl", BLK(BLOCK_PARAGRAPH, 0) }, { "dt", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "embed", TAG_VOID },
+	{ "fieldset", BLK(BLOCK_PARAGRAPH, 0) }, { "figcaption", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "figure", BLK(BLOCK_PARAGRAPH, 0) }, { "footer", BLK(BLOCK_PARAGRAPH, 0) }, { "form", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "h1", BLK(BLOCK_HEADING, 1) }, { "h2", BLK(BLOCK_HEADING, 2) }, { "h3", BLK(BLOCK_HEADING, 3) },
+	{ "h4", BLK(BLOCK_HEADING, 4) }, { "h5", BLK(BLOCK_HEADING, 5) }, { "h6", BLK(BLOCK_HEADING, 6) },
+	{ "head", TAG_SKIP }, { "header", BLK(BLOCK_PARAGRAPH, 0) }, { "hr", TAG_VOID | TAG_HR },
+	{ "image", TAG_IMAGE }, { "img", TAG_VOID | TAG_IMG }, { "input", TAG_VOID },
+	{ "keygen", TAG_VOID },
+	{ "li", BLK(BLOCK_LIST_ITEM, 0) }, { "link", TAG_VOID },
+	{ "main", BLK(BLOCK_PARAGRAPH, 0) }, { "math", TAG_SKIP }, { "meta", TAG_VOID },
+	{ "nav", BLK(BLOCK_PARAGRAPH, 0) }, { "noscript", TAG_SKIP },
+	{ "ol", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "p", BLK(BLOCK_PARAGRAPH, 0) }, { "param", TAG_VOID }, { "pre", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "script", TAG_SKIP }, { "section", BLK(BLOCK_PARAGRAPH, 0) }, { "source", TAG_VOID }, { "style", TAG_SKIP },
+	{ "summary", BLK(BLOCK_PARAGRAPH, 0) }, { "svg", TAG_SKIP },
+	{ "table", BLK(BLOCK_PARAGRAPH, 0) }, { "tbody", BLK(BLOCK_PARAGRAPH, 0) }, { "td", TAG_CELL },
+	{ "template", TAG_SKIP }, { "tfoot", BLK(BLOCK_PARAGRAPH, 0) }, { "th", TAG_CELL },
+	{ "thead", BLK(BLOCK_PARAGRAPH, 0) }, { "title", TAG_SKIP }, { "tr", BLK(BLOCK_ROW, 0) }, { "track", TAG_VOID },
+	{ "ul", BLK(BLOCK_PARAGRAPH, 0) },
+	{ "wbr", TAG_VOID },
 };
+#define TAG_NAME_MAX 10 // the longest of them: blockquote, figcaption
 
-// Contents are left out, and the element is a break in the text.
-static const char *const skip_names[] = { "head", "style", "script", "svg", "math", "noscript", "title", "template" };
+// The first entry for each letter, made on first use.
+static uint8_t tag_first[27];
+static bool tag_first_ready;
 
-static const char *const block_names[] = {
-	"p", "div", "ul", "ol", "dl", "dt", "dd", "table", "section", "article", "aside",
-	"header", "footer", "nav", "main", "figure", "figcaption", "address", "pre", "body",
-	"center", "caption", "fieldset", "form", "details", "summary", "tbody", "thead", "tfoot",
-};
-
-static bool in_list(const char *const *list, size_t count, const char *name) {
-	for (size_t i = 0; i < count; i++) {
-		if (strcasecmp(list[i], name) == 0) return true;
+// The TAG_ bits of a tag name, case ignored (ASCII letters only, as strcasecmp does in the C locale), 0 for any other.
+static unsigned tag_info(const char *name) {
+	if (!tag_first_ready) {
+		int count = (int)(sizeof tag_names / sizeof tag_names[0]);
+		for (int c = 0, i = 0; c < 26; c++) {
+			while (i < count && tag_names[i].name[0] < 'a' + c) i++;
+			tag_first[c] = (uint8_t)i;
+		}
+		tag_first[26] = (uint8_t)count;
+		tag_first_ready = true;
 	}
-	return false;
+	char low[TAG_NAME_MAX + 1];
+	int n = 0;
+	for (; name[n]; n++) {
+		if (n == TAG_NAME_MAX) return 0;
+		char c = name[n];
+		low[n] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+	}
+	low[n] = '\0';
+	if (n == 0 || low[0] < 'a' || low[0] > 'z') return 0;
+	int letter = low[0] - 'a';
+	for (int i = tag_first[letter]; i < tag_first[letter + 1]; i++) {
+		const char *t = tag_names[i].name;
+		int k = 1;
+		while (t[k] && t[k] == low[k]) k++;
+		if (t[k] == low[k]) return tag_names[i].info;
+	}
+	return 0;
 }
-#define IN_LIST(list, name) in_list(list, sizeof list / sizeof list[0], name)
 
 static bool contains_word(const char *list, const char *word) {
 	size_t n = strlen(word);
@@ -43,31 +108,11 @@ void textx_init(TextExtractor *tx, XmlReadFn read, void *user) {
 	tx->need_block = true;
 }
 
-// Describes what kind of block a tag name starts, if any. Returns false for inline tags.
-static bool block_kind(const char *name, BlockKind *kind, int *level) {
-	*level = 0;
-	if ((name[0] == 'h' || name[0] == 'H') && name[1] >= '1' && name[1] <= '6' && name[2] == '\0') {
-		*kind = BLOCK_HEADING;
-		*level = name[1] - '0';
-		return true;
-	}
-	if (strcasecmp(name, "li") == 0) {
-		*kind = BLOCK_LIST_ITEM;
-		return true;
-	}
-	if (strcasecmp(name, "tr") == 0) {
-		*kind = BLOCK_ROW;
-		return true;
-	}
-	if (strcasecmp(name, "blockquote") == 0) {
-		*kind = BLOCK_QUOTE;
-		return true;
-	}
-	if (IN_LIST(block_names, name)) {
-		*kind = BLOCK_PARAGRAPH;
-		return true;
-	}
-	return false;
+// Describes what kind of block a tag starts, if any, from its TAG_ bits. Returns false for inline tags.
+static bool block_kind(unsigned info, BlockKind *kind, int *level) {
+	*kind = TAG_KIND(info);
+	*level = TAG_LEVEL(info);
+	return (info & TAG_BLOCK) != 0;
 }
 
 static void push_block(TextExtractor *tx, const char *name, BlockKind kind, int level) {
@@ -107,8 +152,14 @@ static void current_block(const TextExtractor *tx, BlockKind *kind, int *level) 
 
 static void put_word(TextExtractor *tx, TextItem *item) {
 	item->kind = TEXT_WORD;
-	memcpy(item->text, tx->word, (size_t)tx->word_len);
-	item->text[tx->word_len] = '\0';
+	// A word is a few bytes: a loop, not a call of memcpy for each word. The length is a local: a byte stored could
+	// be any variable for the compiler, which then reads the length again for each byte (decision 120).
+	int n = tx->word_len;
+	const char *src = tx->word;
+	char *dst = item->text;
+	for (int i = 0; i < n; i++) dst[i] = src[i];
+	dst[n] = '\0';
+	item->text_len = n;
 	item->space_before = tx->word_space;
 	tx->word_len = 0;
 }
@@ -190,16 +241,24 @@ static bool scan_text(TextExtractor *tx, TextItem *item) {
 				tx->pending_space = false;
 				tx->block_start = false;
 			}
-			memcpy(tx->word + tx->word_len, ch, (size_t)n);
+			for (int i = 0; i < n; i++) tx->word[tx->word_len + i] = ch[i]; // 1 to 4 bytes
 			tx->word_len += n;
 			tx->scan += (size_t)n;
 			// The rest of a run of plain ASCII letters belongs to the same word (decision 114): each of them would
-			// take the same path through this switch.
-			while (tx->scan < len && tx->word_len < TEXTX_WORD_MAX) {
-				unsigned char c = (unsigned char)text[tx->scan];
-				if (c <= ' ' || c >= 0x80) break;
-				tx->word[tx->word_len++] = (char)c;
-				tx->scan++;
+			// take the same path through this switch. The places are kept in locals while the bytes are copied, or
+			// they are stored and read again for each byte (see put_word, decision 120).
+			{
+				size_t at = tx->scan;
+				int w = tx->word_len;
+				char *word = tx->word;
+				while (at < len && w < TEXTX_WORD_MAX) {
+					unsigned char c = (unsigned char)text[at];
+					if (c <= ' ' || c >= 0x80) break;
+					word[w++] = (char)c;
+					at++;
+				}
+				tx->scan = at;
+				tx->word_len = w;
 			}
 			break;
 		}
@@ -223,6 +282,7 @@ bool textx_next(TextExtractor *tx, TextItem *item) {
 		if (!tx->have_event) {
 			tx->event = xml_next(&tx->xml);
 			tx->have_event = true;
+			tx->tag = tx->event == XML_START || tx->event == XML_END ? tag_info(tx->xml.name) : 0;
 			tx->scan = 0;
 			tx->anchor_done = false;
 		}
@@ -269,7 +329,8 @@ bool textx_next(TextExtractor *tx, TextItem *item) {
 
 		// A tag. Work out what it is.
 		const char *name = x->name;
-		bool is_void = IN_LIST(void_names, name);
+		unsigned tag = tx->tag;
+		bool is_void = (tag & TAG_VOID) != 0;
 
 		if (tx->event == XML_END) {
 			if (is_void) {
@@ -284,7 +345,7 @@ bool textx_next(TextExtractor *tx, TextItem *item) {
 			}
 			BlockKind kind;
 			int level;
-			if (block_kind(name, &kind, &level)) {
+			if (block_kind(tag, &kind, &level)) {
 				// A block ends: flush the word first, then close it.
 				if (tx->word_len > 0) {
 					put_word(tx, item);
@@ -292,7 +353,7 @@ bool textx_next(TextExtractor *tx, TextItem *item) {
 				}
 				pop_block(tx, name);
 				tx->need_block = true;
-			} else if (strcasecmp(name, "td") == 0 || strcasecmp(name, "th") == 0) {
+			} else if (tag & TAG_CELL) {
 				// Table cells are separated like words.
 				if (tx->word_len > 0) {
 					put_word(tx, item);
@@ -307,7 +368,7 @@ bool textx_next(TextExtractor *tx, TextItem *item) {
 		// A start tag.
 		if (tx->skip_depth > 0) {
 			// Inside a skipped part, only images are reported.
-			if (strcasecmp(name, "image") == 0) {
+			if (tag & TAG_IMAGE) {
 				const char *href = xml_attr(x, "href");
 				put_image(item, href);
 				tx->have_event = false;
@@ -322,14 +383,14 @@ bool textx_next(TextExtractor *tx, TextItem *item) {
 		// Anything that is a break in the text first lets a pending word out.
 		BlockKind kind;
 		int level;
-		bool is_block = block_kind(name, &kind, &level);
-		bool is_skip = IN_LIST(skip_names, name);
+		bool is_block = block_kind(tag, &kind, &level);
+		bool is_skip = (tag & TAG_SKIP) != 0;
 		const char *type = xml_attr(x, "type"), *role = xml_attr(x, "role");
 		bool is_pagebreak = (type && contains_word(type, "pagebreak")) || (role && contains_word(role, "doc-pagebreak"));
-		bool is_br = strcasecmp(name, "br") == 0, is_img = strcasecmp(name, "img") == 0;
-		bool is_hr = strcasecmp(name, "hr") == 0;
+		bool is_br = (tag & TAG_BR) != 0, is_img = (tag & TAG_IMG) != 0;
+		bool is_hr = (tag & TAG_HR) != 0;
 
-		bool is_cell = strcasecmp(name, "td") == 0 || strcasecmp(name, "th") == 0;
+		bool is_cell = (tag & TAG_CELL) != 0;
 		if ((is_block || is_skip || is_br || is_img || is_hr || is_cell) && tx->word_len > 0) {
 			put_word(tx, item);
 			return true; // the tag is handled on the next call
@@ -380,6 +441,7 @@ bool textx_next(TextExtractor *tx, TextItem *item) {
 			if (tx->row_cells++ > 0 && !tx->need_block) {
 				item->kind = TEXT_WORD;
 				memcpy(item->text, "|", 2);
+				item->text_len = 1;
 				item->space_before = true;
 				tx->block_start = false;
 				return true;

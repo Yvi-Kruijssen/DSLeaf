@@ -78,8 +78,10 @@ void epub_chapter_close(EpubChapter *chapter);
 bool epub_chapter_has_text(Epub *book, int index);
 
 // True if chapter `index` starts with a picture that gets a page, before any word: its path in the zip and its header
-// are given (as epub_image_info gives them). Used to decode that picture ahead of time (decision 115).
-bool epub_chapter_lead_image(Epub *book, int index, char *path, size_t cap, ImageInfo *info);
+// are given (as epub_image_info gives them). Used to decode that picture ahead of time (decision 115). `alone` (may be
+// NULL) tells whether nothing else in the chapter gets a page (no word and no other picture), as in a plate that is a
+// chapter of its own: then the chapter is read to its end (decision 121).
+bool epub_chapter_lead_image(Epub *book, int index, char *path, size_t cap, ImageInfo *info, bool *alone);
 
 // Pictures (decision 075). `src` is the link as written in chapter `chapter`. Finds the
 // picture in the zip, gives its path inside the zip in `path` and its header in `info`.

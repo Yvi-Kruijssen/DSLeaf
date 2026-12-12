@@ -48,6 +48,7 @@ static size_t build_records(void) {
 			item.space_before = !first;
 			if (w >= sizeof item.text) w = sizeof item.text - 1;
 			memcpy(item.text, s, w);
+			item.text_len = (int)w;
 			n = record_append(records, len, sizeof records, &item);
 			if (n == 0) return len;
 			len += n;

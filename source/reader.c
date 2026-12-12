@@ -213,6 +213,29 @@ static bool has_text(Reader *r, int c) {
 	return text;
 }
 
+// Whether it is known if a chapter has text, without reading any of it.
+static bool text_known(const Reader *r, int c) { return r->chapter_pages && r->chapter_pages[c] != 0; }
+
+// Loads a chapter whose text is not known (text_known) like load_chapter, and tells from what was read whether it has
+// text, as has_text would: 1 if it has, 0 if not (it is loaded all the same, unless it could not be), -1 if it has but
+// could not be loaded. The start of the chapter is then read once, not once to look for text and again to show it
+// (decision 120). Only when the part read does not tell (a long chapter whose first part has no word and no picture)
+// is it looked through by has_text.
+static int load_text_chapter(Reader *r, int c, uint32_t offset) {
+	if (!load_chapter(r, c, offset)) return has_text(r, c) ? -1 : 0; // (a chapter that cannot be opened has no text)
+	const ChapterText *t = &r->text;
+	// A word or a picture that gets a page was read (the picture is one has_text counts: fill_to keeps only those).
+	if (t->has_words || t->image_count > 0) return 1;
+	// The whole chapter is in this one window and it was all read: neither is in it. (Its page count, an empty page,
+	// may have been noted while it was laid out: having no text is what is kept, as has_text would have.)
+	if (t->window == 0 && !t->window_open && !ct_has_next(t)) {
+		if (r->chapter_pages[c] != READER_NO_TEXT) r->pages_changed = true;
+		r->chapter_pages[c] = READER_NO_TEXT;
+		return 0;
+	}
+	return has_text(r, c);
+}
+
 // The next chapter, in the given direction, that has any text. -1 if none.
 static int find_chapter(Reader *r, int from, int step) {
 	for (int c = from + step; c >= 0 && c < r->book.chapter_count; c += step) {
@@ -223,6 +246,11 @@ static int find_chapter(Reader *r, int from, int step) {
 
 EpubResult reader_open(Reader *r, const char *path, int chapter, uint32_t offset, int cols, int rows,
                        int per_view, const LayoutStyle *style) {
+	return reader_open_saved(r, path, chapter, offset, cols, rows, per_view, style, NULL, NULL);
+}
+
+EpubResult reader_open_saved(Reader *r, const char *path, int chapter, uint32_t offset, int cols, int rows,
+                             int per_view, const LayoutStyle *style, ReaderSavedPagesFn saved, void *user) {
 	memset(r, 0, sizeof *r);
 	LayoutStyle fallback = LAYOUT_STYLE_DEFAULT;
 	r->style = style ? *style : fallback;
@@ -254,23 +282,48 @@ EpubResult reader_open(Reader *r, const char *path, int chapter, uint32_t offset
 		return EPUB_ERR_MEMORY;
 	}
 
+	if (saved) saved(r, user); // the chapters without text are known from them
+
 	if (chapter < 0 || chapter >= r->book.chapter_count) {
 		chapter = 0;
 		offset = 0;
 	}
+	// The chapter to show and the first chapter with text, which are the same chapters as when each chapter that
+	// matters was looked at before any was loaded (decision 120): a chapter about to be shown is loaded and looked at
+	// in one go (load_text_chapter). `loaded` is the chapter that is loaded so far, -1 for none.
+	int loaded = -1;
+	int text0;
+	if (chapter == 0 && !text_known(r, 0)) {
+		text0 = load_text_chapter(r, 0, offset);
+		if (text0 < 0) goto failed;
+		if (r->open) loaded = 0;
+	} else {
+		text0 = has_text(r, 0);
+	}
 	// A chapter with nothing to read (a cover picture) at the start is not counted.
-	r->first_chapter = has_text(r, 0) ? 0 : find_chapter(r, 0, 1);
+	r->first_chapter = text0 ? 0 : find_chapter(r, 0, 1);
 	if (r->first_chapter < 0) r->first_chapter = 0;
 	if (offset == 0 && chapter < r->first_chapter) chapter = r->first_chapter;
-	if (offset == 0 && chapter != r->first_chapter && !has_text(r, chapter)) {
-		int next = find_chapter(r, chapter, 1);
-		if (next >= 0) chapter = next;
+	if (offset == 0 && chapter != r->first_chapter && chapter != loaded) {
+		int text;
+		if (text_known(r, chapter)) {
+			text = has_text(r, chapter);
+		} else {
+			text = load_text_chapter(r, chapter, 0);
+			if (text < 0) goto failed;
+			if (r->open) loaded = chapter;
+		}
+		if (!text) {
+			int next = find_chapter(r, chapter, 1);
+			if (next >= 0) chapter = next;
+		}
 	}
-	if (!load_chapter(r, chapter, offset)) {
-		reader_close(r);
-		return EPUB_ERR_READ;
-	}
+	if (chapter != loaded && !load_chapter(r, chapter, offset)) goto failed;
 	return EPUB_OK;
+
+failed:
+	reader_close(r);
+	return EPUB_ERR_READ;
 }
 
 void reader_close(Reader *r) {
@@ -490,25 +543,42 @@ bool reader_page_marked(const Reader *r, int slot, const BookMarks *marks) {
 	return marks_count_range(marks, r->chapter, from, to) > 0;
 }
 
-const CtImage *reader_next_picture(Reader *r) {
-	if (!r->open || r->view_count == 0) return NULL;
+int reader_next_pictures(Reader *r, const CtImage **out, int max) {
+	if (!r->open || r->view_count == 0 || max <= 0) return 0;
+	int n = 0;
 	uint32_t after = r->view[r->view_count - 1].next.offset; // where the page after the ones shown starts, in the window
-	for (int i = 0; i < r->text.image_count; i++) {
-		if (r->text.images[i].offset >= after) return &r->text.images[i]; // (they are in the order of the text)
+	for (int i = 0; i < r->text.image_count && n < max; i++) {
+		if (r->text.images[i].offset >= after) out[n++] = &r->text.images[i]; // (they are in the order of the text)
 	}
-	// The last page of the chapter is shown: the next page is the first one of the following chapter, which may be a
-	// picture (a chapter heading that is drawn, a plate that is a file of its own).
-	if (!r->laid || ct_has_next(&r->text) || r->page + r->per_view < r->page_count) return NULL;
+	// The rest of the chapter is in memory (laid out, and no window follows): the pictures after it are those the
+	// following chapters start with (a chapter heading that is drawn, a plate that is a file of its own). They are
+	// named from any page of the chapter, not only its last (decision 121): a few pages read quickly, such as a list of
+	// contents, then leave the time to decode them.
+	if (n == max || !r->laid || ct_has_next(&r->text)) return n;
 	if (r->lead_for != r->chapter + 1) {
 		r->lead_for = r->chapter + 1;
-		r->lead_found = false;
+		r->lead_found = r->lead2_found = false;
 		int next = find_chapter(r, r->chapter, 1);
+		bool alone = false;
 		if (next >= 0) {
 			memset(&r->lead, 0, sizeof r->lead);
-			r->lead_found = epub_chapter_lead_image(&r->book, next, r->lead.path, sizeof r->lead.path, &r->lead.info);
+			r->lead_found = epub_chapter_lead_image(&r->book, next, r->lead.path, sizeof r->lead.path, &r->lead.info, &alone);
+		}
+		// A chapter that is only a picture is gone through quickly: the picture after it is looked for too.
+		int after_next = r->lead_found && alone ? find_chapter(r, next, 1) : -1;
+		if (after_next >= 0) {
+			memset(&r->lead2, 0, sizeof r->lead2);
+			r->lead2_found = epub_chapter_lead_image(&r->book, after_next, r->lead2.path, sizeof r->lead2.path, &r->lead2.info, NULL);
 		}
 	}
-	return r->lead_found ? &r->lead : NULL;
+	if (r->lead_found && n < max) out[n++] = &r->lead;
+	if (r->lead_found && r->lead2_found && n < max) out[n++] = &r->lead2;
+	return n;
+}
+
+const CtImage *reader_next_picture(Reader *r) {
+	const CtImage *next;
+	return reader_next_pictures(r, &next, 1) == 1 ? next : NULL;
 }
 
 void reader_set_notice(Reader *r, const char *text) {
@@ -634,6 +704,7 @@ static int count_window(const Reader *r, const ChapterText *ct) {
 static PageStart counter_next;
 static int counter_win_pages;
 static bool counter_laid;
+static bool counter_has_text; // a window of the chapter had words or a picture that gets a page
 
 static void counter_start_window(void) {
 	counter_next = layout_first_page();
@@ -674,7 +745,8 @@ bool reader_count_step(Reader *r) {
 	if (!counter_open) {
 		int c = next_unknown(r);
 		if (c < 0) return false;
-		if (!has_text(r, c)) return true; // marked as having no text
+		// Not has_text first: it read the start of the chapter, which the counter then read again (decision 120). The
+		// counter finds out the same thing: a chapter without words or pictures counts no pages.
 		if (!ct_open_start(&counter, &r->book, c)) {
 			r->chapter_pages[c] = READER_NO_TEXT; // it cannot be read, so it counts no pages (and is not tried again)
 			r->pages_changed = true;
@@ -683,19 +755,21 @@ bool reader_count_step(Reader *r) {
 		counter_open = true;
 		counter_chapter = c;
 		counter_sum = 0;
+		counter_has_text = false;
 		counter_start_window();
 		return true;
 	}
 
 	ct_fill_more(&counter, READER_IDLE_BYTES);
 	counter_count_more(r);
+	if (counter.has_words || counter.image_count > 0) counter_has_text = true;
 	if (!counter_laid) return true;
 
 	counter_sum += (uint32_t)counter_win_pages;
 	if (!ct_has_next(&counter)) {
 		uint16_t n = counter_sum >= READER_NO_TEXT ? READER_NO_TEXT - 1 : (uint16_t)counter_sum;
 		if (n == 0) n = 1;
-		r->chapter_pages[counter_chapter] = n;
+		r->chapter_pages[counter_chapter] = counter_has_text ? n : READER_NO_TEXT;
 		r->pages_changed = true;
 		counter_close();
 	} else if (!ct_next_window_lazy(&counter, 0)) {
@@ -821,7 +895,7 @@ int reader_export_pages(const Reader *r, uint16_t *out, int cap) {
 }
 
 int reader_import_pages(Reader *r, const uint16_t *pages, int count) {
-	if (!r->open || !r->chapter_pages || count != r->book.chapter_count) return 0;
+	if (!r->chapter_pages || count != r->book.chapter_count) return 0; // (also while the book is being opened)
 	int taken = 0;
 	for (int i = 0; i < count; i++) {
 		if (r->chapter_pages[i] == 0 && pages[i] != 0) {

@@ -13,9 +13,12 @@ DecResult picture_decode(Epub *book, const CtImage *image, int area_w, int area_
                          PicSizeFn put_size, void *user);
 
 // Decodes a picture into the cache without showing it (decision 115), so that it is there when its page comes up. The
-// reader does this for the next picture while nothing is pressed. `stop` is asked before every row of the picture and
-// ends the work when it says true (a key was pressed): DEC_STOPPED, and nothing is kept. DEC_OK when the picture is in
-// the cache now (or was already). A picture that cannot be decoded is remembered and not tried again.
+// reader does this for the next picture while nothing is pressed. `stop` is asked before every piece of the picture (a
+// row of blocks of a JPEG, a few rows of a PNG) and ends the work when it says true (a key was pressed): DEC_STOPPED. The
+// picture is then left half done and the next call for it goes on where it stopped; it is in the cache only once it
+// is finished, and showing it first decodes the rest (decision 122). Asking for another picture, picture_decode of
+// another one and picture_cache_clear drop it. DEC_OK when the picture is in the cache now (or was already). A picture
+// that cannot be decoded is remembered and not tried again.
 DecResult picture_prefetch(Epub *book, const CtImage *image, int area_w, int area_h, bool (*stop)(void *user), void *user);
 
 // True if the picture is in the cache for that area, so that showing it takes no time.

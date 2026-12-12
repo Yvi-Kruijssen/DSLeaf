@@ -53,6 +53,7 @@ typedef enum {
 typedef struct {
 	TextItemKind kind;
 	char text[XML_ATTR_VALUE_MAX]; // WORD: the word. IMAGE: the file name. Otherwise empty.
+	int text_len;                  // WORD: the bytes of the word, so that they are not counted again (decision 120); 0: count them
 	bool space_before;             // WORD
 	BlockKind block;               // BLOCK
 	int level;                     // BLOCK: heading level 1 to 6, otherwise 0
@@ -68,6 +69,7 @@ typedef struct {
 	XmlReader xml;
 	bool have_event;
 	XmlEvent event;
+	unsigned tag;  // what the tag of `event` is (TAG_ bits of textx.c, decision 120)
 	size_t scan; // position in the current text piece
 
 	char word[TEXTX_WORD_MAX + 1];

@@ -292,6 +292,18 @@ static bool decode_block(Dec *d, Comp *c, int n, int kmax, int16_t out[64], int 
 	// The loop above ends at its `break` with k <= kmax, which is the end of the block.
 	while (k > kmax && k < 64) {
 		if (bc < 25) REFILL(d, bb, bc);
+		// A short code and its extra bits are stepped over with one lookup (ac_fast, as above): 89 per cent of the
+		// coefficients of the test books' pictures. A big picture shown at 1/8 is 6 to 9 per cent faster (decision 120).
+		uint32_t fa = fast_ac[bb >> 23];
+		if (fa) {
+			bb <<= fa & 0xFF;
+			bc -= (int)(fa & 0xFF);
+			if (fa & AC_EOB) break;
+			k += (int)((fa >> 8) & 15);
+			if (k > 63) return false;
+			k++;
+			continue;
+		}
 		e = ac->look[bb >> 23];
 		int rs;
 		if (e) {
@@ -324,6 +336,54 @@ static bool decode_block(Dec *d, Comp *c, int n, int kmax, int16_t out[64], int 
 }
 
 static uint8_t clamp8(int v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
+
+// One pass of the 8 point inverse DCT of `idct8` over in[0], in[s], ... in[7 s], as exact integer sums: out[x] is
+// sum over u of idct8[x][u] * in[u s]. Row 7 - x of the table is row x with the sign of the odd columns turned, so the
+// sums of the even and of the odd columns are made once for both (and the even ones again for x and 3 - x). The products
+// and their sums are the same as the table's, so the results are too, with about a third of the multiplications: the full
+// size inverse DCT was a third of the time of a picture that is not shrunk (decision 120).
+#define IDCT8_PASS(in, s, out)                                                                                    \
+	do {                                                                                                           \
+		int i0_ = (in)[0], i1_ = (in)[1 * (s)], i2_ = (in)[2 * (s)], i3_ = (in)[3 * (s)];                          \
+		int i4_ = (in)[4 * (s)], i5_ = (in)[5 * (s)], i6_ = (in)[6 * (s)], i7_ = (in)[7 * (s)];                    \
+		int a0_ = 1448 * i0_ + 1448 * i4_, a1_ = 1448 * i0_ - 1448 * i4_;                                         \
+		int b0_ = 1892 * i2_ + 784 * i6_, b1_ = 784 * i2_ - 1892 * i6_;                                           \
+		int e0_ = a0_ + b0_, e3_ = a0_ - b0_, e1_ = a1_ + b1_, e2_ = a1_ - b1_;                                   \
+		int o0_ = 2009 * i1_ + 1703 * i3_ + 1138 * i5_ + 400 * i7_;                                                \
+		int o1_ = 1703 * i1_ - 400 * i3_ - 2009 * i5_ - 1138 * i7_;                                                \
+		int o2_ = 1138 * i1_ - 2009 * i3_ + 400 * i5_ + 1703 * i7_;                                                \
+		int o3_ = 400 * i1_ - 1138 * i3_ + 1703 * i5_ - 2009 * i7_;                                                \
+		(out)[0] = e0_ + o0_; (out)[7] = e0_ - o0_;                                                                \
+		(out)[1] = e1_ + o1_; (out)[6] = e1_ - o1_;                                                                \
+		(out)[2] = e2_ + o2_; (out)[5] = e2_ - o2_;                                                                \
+		(out)[3] = e3_ + o3_; (out)[4] = e3_ - o3_;                                                                \
+	} while (0)
+
+// The full size inverse DCT: the same results as the table loops of idct() for n = 8.
+static void idct8x8(const int16_t *f, uint8_t *dst, int stride, int rows) {
+	int tmp[8][8];
+	for (int v = 0; v < 8; v++) {
+		if (v >= rows) { // a row of zero coefficients (the table loops leave it out, which adds the same nothing)
+			for (int x = 0; x < 8; x++) tmp[v][x] = 0;
+			continue;
+		}
+		const int16_t *row = f + v * 8;
+		if (!(row[1] | row[2] | row[3] | row[4] | row[5] | row[6] | row[7])) { // only the first coefficient
+			int c = (1448 * row[0]) >> 9;
+			for (int x = 0; x < 8; x++) tmp[v][x] = c;
+			continue;
+		}
+		int out[8];
+		IDCT8_PASS(row, 1, out);
+		for (int x = 0; x < 8; x++) tmp[v][x] = out[x] >> 9;
+	}
+	for (int x = 0; x < 8; x++) {
+		int out[8];
+		IDCT8_PASS(&tmp[0][x], 8, out);
+		uint8_t *d = dst + x;
+		for (int y = 0; y < 8; y++, d += stride) d[0] = clamp8(((out[y] + (1 << 14)) >> 15) + 128);
+	}
+}
 
 // Inverse DCT of the n x n low frequencies, written as n x n pixels at `dst` with row distance `stride`. `rows` is
 // the number of rows of coefficients that can be non zero. The results do not depend on the shortcuts.
@@ -373,6 +433,10 @@ static void idct(const int16_t *f, int n, uint8_t *dst, int stride, int rows, bo
 			dst[stride + x] = clamp8(((e1 + o1 + (1 << 14)) >> 15) + 128);
 			dst[2 * stride + x] = clamp8(((e1 - o1 + (1 << 14)) >> 15) + 128);
 		}
+		return;
+	}
+	if (n == 8) {
+		idct8x8(f, dst, stride, rows);
 		return;
 	}
 	const int16_t *t;
@@ -436,45 +500,64 @@ typedef struct {
 	Comp comp[4];
 } Frame;
 
-DecResult jpeg_decode(ImageReadFn read, void *read_user, const ImageInfo *info, int want_w, int want_h,
-                      const ImageSink *sink) {
+// A picture being decoded, between the steps (decision 122): what jpeg_decode kept in local variables.
+struct JpegJob {
+	Dec d;
+	Frame fr;
+	ImageSink sink;
+	uint8_t *rgb;
+	uint16_t *xmap[3];
+	int n, kmax, ow, oh, hmax, vmax, mcus_x, mcus_y;
+	bool half_chroma;
+	int restart_count, next_rst, out_y, my; // where the decoding is: the next row of blocks is `my`
+};
+
+void jpeg_end(JpegJob *j) {
+	if (!j) return;
+	for (int i = 0; i < 4; i++) free(j->fr.comp[i].plane);
+	free(j->rgb);
+	for (int i = 0; i < 3; i++) free(j->xmap[i]);
+	free(j);
+}
+
+DecResult jpeg_begin(JpegJob **out, ImageReadFn read, void *read_user, const ImageInfo *info, int want_w, int want_h,
+                     const ImageSink *sink) {
+	*out = NULL;
 	if (info->kind != IMAGE_JPEG) return DEC_BAD;
 	if (info->progressive) return DEC_UNSUPPORTED;
 	if (info->components != 1 && info->components != 3) return DEC_UNSUPPORTED;
 
-	Dec *d = calloc(1, sizeof *d);
-	if (!d) return DEC_MEMORY;
+	JpegJob *j = calloc(1, sizeof *j);
+	if (!j) return DEC_MEMORY;
+	Dec *d = &j->d;
+	Frame *fr = &j->fr;
+	j->sink = *sink;
 	d->read = read;
 	d->user = read_user;
 	d->adobe_transform = -1;
 
-	Frame fr;
-	memset(&fr, 0, sizeof fr);
 	DecResult result = DEC_BAD;
-	uint8_t *rgb = NULL;
-	uint16_t *xmap[3] = { NULL, NULL, NULL };
-	int16_t blk[64];
 	bool have_frame = false;
 
-	if (get_u16(d) != 0xFFD8) goto done;
+	if (get_u16(d) != 0xFFD8) goto fail;
 	for (;;) {
 		int m = next_marker(d);
-		if (m < 0) goto done;
+		if (m < 0) goto fail;
 		if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) continue;
-		if (m == 0xD9) goto done;
+		if (m == 0xD9) goto fail;
 		int len = get_u16(d);
-		if (len < 2) goto done;
+		if (len < 2) goto fail;
 		len -= 2;
 		if (m == 0xDB) { // quantisation tables
 			while (len > 0) {
 				int pq = get_byte(d);
-				if (pq < 0) goto done;
+				if (pq < 0) goto fail;
 				int prec = pq >> 4, id = pq & 15;
 				len--;
-				if (id > 3 || prec > 1) goto done;
+				if (id > 3 || prec > 1) goto fail;
 				for (int i = 0; i < 64; i++) {
 					int v = prec ? get_u16(d) : get_byte(d);
-					if (v < 0) goto done;
+					if (v < 0) goto fail;
 					d->qt[id][zigzag[i]] = (uint16_t)v;
 				}
 				len -= prec ? 128 : 64;
@@ -483,27 +566,27 @@ DecResult jpeg_decode(ImageReadFn read, void *read_user, const ImageInfo *info, 
 		} else if (m == 0xC4) { // Huffman tables
 			while (len > 0) {
 				int tc = get_byte(d);
-				if (tc < 0) goto done;
+				if (tc < 0) goto fail;
 				len--;
 				int cls = tc >> 4, id = tc & 15;
-				if (cls > 1 || id > 3) goto done;
+				if (cls > 1 || id > 3) goto fail;
 				Huff *h = cls ? &d->ac[id] : &d->dc[id];
 				memset(h, 0, sizeof *h);
 				int total = 0;
 				for (int i = 1; i <= 16; i++) {
 					int b = get_byte(d);
-					if (b < 0) goto done;
+					if (b < 0) goto fail;
 					h->bits[i] = (uint8_t)b;
 					total += b;
 				}
-				if (total > 256) goto done;
+				if (total > 256) goto fail;
 				for (int i = 0; i < total; i++) {
 					int b = get_byte(d);
-					if (b < 0) goto done;
+					if (b < 0) goto fail;
 					h->vals[i] = (uint8_t)b;
 				}
 				len -= 16 + total;
-				if (!build_huff(h)) goto done;
+				if (!build_huff(h)) goto fail;
 				if (cls) build_fast_ac(h, d->ac_fast[id]);
 			}
 		} else if (m == 0xDD) {
@@ -516,182 +599,206 @@ DecResult jpeg_decode(ImageReadFn read, void *read_user, const ImageInfo *info, 
 			if (memcmp(a, "Adobe", 5) == 0) d->adobe_transform = a[11];
 		} else if (m == 0xC0 || m == 0xC1) {
 			int prec = get_byte(d);
-			fr.height = get_u16(d);
-			fr.width = get_u16(d);
-			fr.ncomp = get_byte(d);
+			fr->height = get_u16(d);
+			fr->width = get_u16(d);
+			fr->ncomp = get_byte(d);
 			len -= 6;
-			if (prec != 8) { result = DEC_UNSUPPORTED; goto done; }
-			if (fr.width <= 0 || fr.height <= 0 || (fr.ncomp != 1 && fr.ncomp != 3)) { result = DEC_UNSUPPORTED; goto done; }
-			for (int i = 0; i < fr.ncomp; i++) {
-				fr.comp[i].id = get_byte(d);
+			if (prec != 8) { result = DEC_UNSUPPORTED; goto fail; }
+			if (fr->width <= 0 || fr->height <= 0 || (fr->ncomp != 1 && fr->ncomp != 3)) { result = DEC_UNSUPPORTED; goto fail; }
+			for (int i = 0; i < fr->ncomp; i++) {
+				fr->comp[i].id = get_byte(d);
 				int hv = get_byte(d);
-				fr.comp[i].tq = get_byte(d);
+				fr->comp[i].tq = get_byte(d);
 				len -= 3;
-				fr.comp[i].h = hv >> 4;
-				fr.comp[i].v = hv & 15;
-				if (fr.comp[i].h < 1 || fr.comp[i].h > 4 || fr.comp[i].v < 1 || fr.comp[i].v > 4 || fr.comp[i].tq > 3) {
+				fr->comp[i].h = hv >> 4;
+				fr->comp[i].v = hv & 15;
+				if (fr->comp[i].h < 1 || fr->comp[i].h > 4 || fr->comp[i].v < 1 || fr->comp[i].v > 4 || fr->comp[i].tq > 3) {
 					result = DEC_UNSUPPORTED;
-					goto done;
+					goto fail;
 				}
 			}
 			have_frame = true;
 		} else if ((m >= 0xC2 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC)) {
 			result = DEC_UNSUPPORTED; // progressive, lossless or arithmetic coded
-			goto done;
+			goto fail;
 		} else if (m == 0xDA) {
-			if (!have_frame) goto done;
+			if (!have_frame) goto fail;
 			int ns = get_byte(d);
 			len--;
-			if (ns != fr.ncomp) { result = DEC_UNSUPPORTED; goto done; } // several scans
+			if (ns != fr->ncomp) { result = DEC_UNSUPPORTED; goto fail; } // several scans
 			for (int i = 0; i < ns; i++) {
 				int cid = get_byte(d), tt = get_byte(d);
 				len -= 2;
 				int k = -1;
-				for (int j = 0; j < fr.ncomp; j++) if (fr.comp[j].id == cid) k = j;
-				if (k < 0) goto done;
-				fr.comp[k].dc_table = (tt >> 4) & 3;
-				fr.comp[k].ac_table = tt & 3;
+				for (int q = 0; q < fr->ncomp; q++) if (fr->comp[q].id == cid) k = q;
+				if (k < 0) goto fail;
+				fr->comp[k].dc_table = (tt >> 4) & 3;
+				fr->comp[k].ac_table = tt & 3;
 			}
 			while (len-- > 0) get_byte(d);
 			break;
 		}
-		while (len-- > 0) if (get_byte(d) < 0) goto done;
+		while (len-- > 0) if (get_byte(d) < 0) goto fail;
 	}
 
-	for (int i = 0; i < fr.ncomp; i++) {
-		Comp *c = &fr.comp[i];
-		if (!d->qt_present[c->tq] || !d->dc[c->dc_table].present || !d->ac[c->ac_table].present) goto done;
+	for (int i = 0; i < fr->ncomp; i++) {
+		Comp *c = &fr->comp[i];
+		if (!d->qt_present[c->tq] || !d->dc[c->dc_table].present || !d->ac[c->ac_table].present) goto fail;
 	}
 
 	// Decoded size: the smallest of 1/8, 2/8, 4/8 and 8/8 that keeps what the screen can show.
 	int n = 8;
 	for (int cand = 1; cand <= 4; cand *= 2) {
-		if ((fr.width * cand + 7) / 8 >= want_w && (fr.height * cand + 7) / 8 >= want_h) {
+		if ((fr->width * cand + 7) / 8 >= want_w && (fr->height * cand + 7) / 8 >= want_h) {
 			n = cand;
 			break;
 		}
 	}
-	int ow = (fr.width * n + 7) / 8, oh = (fr.height * n + 7) / 8;
+	j->n = n;
+	j->ow = (fr->width * n + 7) / 8;
+	j->oh = (fr->height * n + 7) / 8;
 	// The last coefficient, in the order of the file, that lies in the n x n corner this size uses.
 	int kmax = 63;
 	while (kmax > 0 && ((zigzag[kmax] & 7) >= n || (zigzag[kmax] >> 3) >= n)) kmax--;
+	j->kmax = kmax;
 
 	int hmax = 1, vmax = 1;
-	for (int i = 0; i < fr.ncomp; i++) {
-		if (fr.comp[i].h > hmax) hmax = fr.comp[i].h;
-		if (fr.comp[i].v > vmax) vmax = fr.comp[i].v;
+	for (int i = 0; i < fr->ncomp; i++) {
+		if (fr->comp[i].h > hmax) hmax = fr->comp[i].h;
+		if (fr->comp[i].v > vmax) vmax = fr->comp[i].v;
 	}
-	if (fr.ncomp == 1) { // a single component is not subsampled
-		fr.comp[0].h = hmax = 1;
-		fr.comp[0].v = vmax = 1;
+	if (fr->ncomp == 1) { // a single component is not subsampled
+		fr->comp[0].h = hmax = 1;
+		fr->comp[0].v = vmax = 1;
 	}
-	int mcus_x = (fr.width + 8 * hmax - 1) / (8 * hmax);
-	int mcus_y = (fr.height + 8 * vmax - 1) / (8 * vmax);
+	j->hmax = hmax;
+	j->vmax = vmax;
+	j->mcus_x = (fr->width + 8 * hmax - 1) / (8 * hmax);
+	j->mcus_y = (fr->height + 8 * vmax - 1) / (8 * vmax);
 
-	for (int i = 0; i < fr.ncomp; i++) {
-		Comp *c = &fr.comp[i];
-		c->plane_w = mcus_x * c->h * n;
+	for (int i = 0; i < fr->ncomp; i++) {
+		Comp *c = &fr->comp[i];
+		c->plane_w = j->mcus_x * c->h * n;
 		c->plane_h = c->v * n;
 		c->plane = malloc((size_t)c->plane_w * (size_t)c->plane_h);
-		if (!c->plane) { result = DEC_MEMORY; goto done; }
+		if (!c->plane) { result = DEC_MEMORY; goto fail; }
 	}
-	rgb = malloc((size_t)ow * 3);
-	if (!rgb) { result = DEC_MEMORY; goto done; }
+	j->rgb = malloc((size_t)j->ow * 3);
+	if (!j->rgb) { result = DEC_MEMORY; goto fail; }
 	// The column of each component that belongs to each output column (the chroma of a subsampled picture is
 	// shared), worked out once instead of for every pixel.
-	for (int i = 0; i < fr.ncomp && fr.ncomp == 3; i++) {
-		xmap[i] = malloc((size_t)ow * sizeof *xmap[i]);
-		if (!xmap[i]) { result = DEC_MEMORY; goto done; }
-		for (int x = 0; x < ow; x++) xmap[i][x] = (uint16_t)(x * fr.comp[i].h / hmax);
+	for (int i = 0; i < fr->ncomp && fr->ncomp == 3; i++) {
+		j->xmap[i] = malloc((size_t)j->ow * sizeof *j->xmap[i]);
+		if (!j->xmap[i]) { result = DEC_MEMORY; goto fail; }
+		for (int x = 0; x < j->ow; x++) j->xmap[i][x] = (uint16_t)(x * fr->comp[i].h / hmax);
 	}
-	if (fr.ncomp == 3) init_ycc_tables();
+	if (fr->ncomp == 3) init_ycc_tables();
 	// Luma at full width and both chroma components at half of it (4:2:0 and 4:2:2, nearly every colour JPEG).
-	bool half_chroma = fr.ncomp == 3 && fr.comp[0].h == 2 && hmax == 2 && fr.comp[1].h == 1 && fr.comp[2].h == 1;
+	j->half_chroma = fr->ncomp == 3 && fr->comp[0].h == 2 && hmax == 2 && fr->comp[1].h == 1 && fr->comp[2].h == 1;
 
-	if (!sink->begin(sink->user, ow, oh)) { result = DEC_STOPPED; goto done; }
+	if (!j->sink.begin(j->sink.user, j->ow, j->oh)) { result = DEC_STOPPED; goto fail; }
+	*out = j;
+	return DEC_MORE;
 
-	int restart_count = 0, next_rst = 0;
-	int out_y = 0;
-	for (int my = 0; my < mcus_y; my++) {
-		for (int mx = 0; mx < mcus_x; mx++) {
-			if (d->restart_interval && restart_count == d->restart_interval) {
-				// Byte align, find the RSTn marker, start the predictions again.
-				d->bitbuf = 0;
-				d->bitcnt = 0;
-				if (!d->marker) d->marker = next_marker(d);
-				if (d->marker < 0xD0 || d->marker > 0xD7) goto done;
-				d->marker = 0;
-				next_rst = (next_rst + 1) & 7;
-				for (int i = 0; i < fr.ncomp; i++) fr.comp[i].pred = 0;
-				restart_count = 0;
-			}
-			restart_count++;
-			for (int i = 0; i < fr.ncomp; i++) {
-				Comp *c = &fr.comp[i];
-				for (int by = 0; by < c->v; by++) {
-					for (int bx = 0; bx < c->h; bx++) {
-						int rows;
-						bool only_dc;
-						if (!decode_block(d, c, n, kmax, blk, &rows, &only_dc)) goto done;
-						idct(blk, n, c->plane + (by * n) * c->plane_w + (mx * c->h + bx) * n, c->plane_w, rows, only_dc);
-					}
-				}
-			}
+fail:
+	jpeg_end(j);
+	return result;
+}
+
+DecResult jpeg_step(JpegJob *j) {
+	if (j->my >= j->mcus_y) return DEC_OK;
+	Dec *d = &j->d;
+	Frame *fr = &j->fr;
+	const int n = j->n, kmax = j->kmax, ow = j->ow, oh = j->oh, vmax = j->vmax;
+	const int mcus_x = j->mcus_x;
+	uint8_t *rgb = j->rgb;
+	uint16_t *const *xmap = j->xmap;
+	int16_t blk[64];
+
+	// One row of blocks.
+	for (int mx = 0; mx < mcus_x; mx++) {
+		if (d->restart_interval && j->restart_count == d->restart_interval) {
+			// Byte align, find the RSTn marker, start the predictions again.
+			d->bitbuf = 0;
+			d->bitcnt = 0;
+			if (!d->marker) d->marker = next_marker(d);
+			if (d->marker < 0xD0 || d->marker > 0xD7) return DEC_BAD;
+			d->marker = 0;
+			j->next_rst = (j->next_rst + 1) & 7;
+			for (int i = 0; i < fr->ncomp; i++) fr->comp[i].pred = 0;
+			j->restart_count = 0;
 		}
-		(void)next_rst;
-
-		// Colour convert the rows of this MCU row.
-		for (int ry = 0; ry < vmax * n && out_y < oh; ry++, out_y++) {
-			const uint8_t *src[3];
-			for (int i = 0; i < fr.ncomp; i++) {
-				const Comp *c = &fr.comp[i];
-				src[i] = c->plane + (ry * c->v / vmax) * c->plane_w;
-			}
-			if (fr.ncomp == 1) {
-				for (int x = 0; x < ow; x++) rgb[x * 3] = rgb[x * 3 + 1] = rgb[x * 3 + 2] = src[0][x];
-			} else if (d->adobe_transform == 0) {
-				for (int x = 0; x < ow; x++) {
-					uint8_t *o = rgb + x * 3;
-					o[0] = src[0][xmap[0][x]];
-					o[1] = src[1][xmap[1][x]];
-					o[2] = src[2][xmap[2][x]];
-				}
-			} else if (half_chroma) {
-				// The usual sampling: two pixels share one pair of chroma values, which are looked up once for both
-				// (the same sums as the loop below, decision 114).
-				const uint8_t *sy = src[0], *scb = src[1], *scr = src[2];
-				uint8_t *o = rgb;
-				for (int x = 0; x < ow; x += 2, o += 6) {
-					int cb = scb[x >> 1], cr = scr[x >> 1];
-					int dr = cr_to_r[cr], dg = (cb_to_g[cb] + cr_to_g[cr]) >> 16, db = cb_to_b[cb];
-					int Y = sy[x];
-					o[0] = clamp8(Y + dr);
-					o[1] = clamp8(Y - dg);
-					o[2] = clamp8(Y + db);
-					if (x + 1 >= ow) break;
-					Y = sy[x + 1];
-					o[3] = clamp8(Y + dr);
-					o[4] = clamp8(Y - dg);
-					o[5] = clamp8(Y + db);
-				}
-			} else {
-				for (int x = 0; x < ow; x++) {
-					int Y = src[0][xmap[0][x]], cb = src[1][xmap[1][x]], cr = src[2][xmap[2][x]];
-					uint8_t *o = rgb + x * 3;
-					o[0] = clamp8(Y + cr_to_r[cr]);
-					o[1] = clamp8(Y - ((cb_to_g[cb] + cr_to_g[cr]) >> 16));
-					o[2] = clamp8(Y + cb_to_b[cb]);
+		j->restart_count++;
+		for (int i = 0; i < fr->ncomp; i++) {
+			Comp *c = &fr->comp[i];
+			for (int by = 0; by < c->v; by++) {
+				for (int bx = 0; bx < c->h; bx++) {
+					int rows;
+					bool only_dc;
+					if (!decode_block(d, c, n, kmax, blk, &rows, &only_dc)) return DEC_BAD;
+					idct(blk, n, c->plane + (by * n) * c->plane_w + (mx * c->h + bx) * n, c->plane_w, rows, only_dc);
 				}
 			}
-			if (!sink->row(sink->user, out_y, rgb)) { result = DEC_STOPPED; goto done; }
 		}
 	}
-	result = DEC_OK;
+	j->my++;
 
-done:
-	for (int i = 0; i < 4; i++) free(fr.comp[i].plane);
-	free(rgb);
-	for (int i = 0; i < 3; i++) free(xmap[i]);
-	free(d);
+	// Colour convert the rows of this MCU row.
+	for (int ry = 0; ry < vmax * n && j->out_y < oh; ry++, j->out_y++) {
+		const uint8_t *src[3];
+		for (int i = 0; i < fr->ncomp; i++) {
+			const Comp *c = &fr->comp[i];
+			src[i] = c->plane + (ry * c->v / vmax) * c->plane_w;
+		}
+		if (fr->ncomp == 1) {
+			for (int x = 0; x < ow; x++) rgb[x * 3] = rgb[x * 3 + 1] = rgb[x * 3 + 2] = src[0][x];
+		} else if (d->adobe_transform == 0) {
+			for (int x = 0; x < ow; x++) {
+				uint8_t *o = rgb + x * 3;
+				o[0] = src[0][xmap[0][x]];
+				o[1] = src[1][xmap[1][x]];
+				o[2] = src[2][xmap[2][x]];
+			}
+		} else if (j->half_chroma) {
+			// The usual sampling: two pixels share one pair of chroma values, which are looked up once for both
+			// (the same sums as the loop below, decision 114).
+			const uint8_t *sy = src[0], *scb = src[1], *scr = src[2];
+			uint8_t *o = rgb;
+			for (int x = 0; x < ow; x += 2, o += 6) {
+				int cb = scb[x >> 1], cr = scr[x >> 1];
+				int dr = cr_to_r[cr], dg = (cb_to_g[cb] + cr_to_g[cr]) >> 16, db = cb_to_b[cb];
+				int Y = sy[x];
+				o[0] = clamp8(Y + dr);
+				o[1] = clamp8(Y - dg);
+				o[2] = clamp8(Y + db);
+				if (x + 1 >= ow) break;
+				Y = sy[x + 1];
+				o[3] = clamp8(Y + dr);
+				o[4] = clamp8(Y - dg);
+				o[5] = clamp8(Y + db);
+			}
+		} else {
+			for (int x = 0; x < ow; x++) {
+				int Y = src[0][xmap[0][x]], cb = src[1][xmap[1][x]], cr = src[2][xmap[2][x]];
+				uint8_t *o = rgb + x * 3;
+				o[0] = clamp8(Y + cr_to_r[cr]);
+				o[1] = clamp8(Y - ((cb_to_g[cb] + cr_to_g[cr]) >> 16));
+				o[2] = clamp8(Y + cb_to_b[cb]);
+			}
+		}
+		if (!j->sink.row(j->sink.user, j->out_y, rgb)) {
+			j->out_y++; // (the row was given)
+			return DEC_STOPPED;
+		}
+	}
+	return j->my >= j->mcus_y ? DEC_OK : DEC_MORE;
+}
+
+DecResult jpeg_decode(ImageReadFn read, void *read_user, const ImageInfo *info, int want_w, int want_h,
+                      const ImageSink *sink) {
+	JpegJob *j;
+	DecResult result = jpeg_begin(&j, read, read_user, info, want_w, want_h, sink);
+	while (result == DEC_MORE) result = jpeg_step(j);
+	jpeg_end(j);
 	return result;
 }

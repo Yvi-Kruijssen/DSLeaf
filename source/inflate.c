@@ -355,11 +355,27 @@ int inflate_read(Inflate *s, uint8_t *out, size_t cap) {
 						break;
 					}
 					uint32_t from = wpos - dist;
-					do {
-						uint8_t b = window[from++ & WMASK];
-						window[wpos++ & WMASK] = b;
-						out[n++] = b;
-					} while (--len > 0);
+					uint32_t fi = from & WMASK, wi = wpos & WMASK;
+					if (fi + (uint32_t)len <= INFLATE_WINDOW && wi + (uint32_t)len <= INFLATE_WINDOW) {
+						// Neither the bytes copied nor their new place go round the end of the window (nearly
+						// always): plain pointers, without a mask for each byte (decision 120). From the front, a byte
+						// at a time, as a match may repeat its own bytes, the same as the loop below.
+						const uint8_t *src = window + fi;
+						uint8_t *dst = window + wi, *o = out + n;
+						for (int k = 0; k < len; k++) {
+							uint8_t b = src[k];
+							dst[k] = b;
+							o[k] = b;
+						}
+						wpos += (uint32_t)len;
+						n += (size_t)len;
+					} else {
+						do {
+							uint8_t b = window[from++ & WMASK];
+							window[wpos++ & WMASK] = b;
+							out[n++] = b;
+						} while (--len > 0);
+					}
 				}
 				s->in_pos = ip;
 				s->bitbuf = bb;

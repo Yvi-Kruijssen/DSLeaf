@@ -286,8 +286,24 @@ static void read_attr_value(XmlReader *r, char *dst, size_t cap) {
 	int q = rd(r);
 
 	if (q == '"' || q == '\'') {
-		int c;
-		while ((c = rd(r)) >= 0 && c != q) {
+		for (;;) {
+			// The plain bytes in the buffer, up to the quote, an entity or the end of the buffer, are taken in one go:
+			// the same bytes rd would give one call at a time (a value is most of a tag, and the tags of the package
+			// file most of opening a book, decision 120). Nothing is pushed back here: rd took the last byte.
+			if (r->pushed < 0) {
+				const uint8_t *buf = r->buf;
+				size_t pos = r->pos, end = r->len, len = s.len;
+				while (pos < end) {
+					uint8_t b = buf[pos];
+					if (b == q || b == '&') break;
+					if (len < s.cap) dst[len++] = (char)b;
+					pos++;
+				}
+				r->pos = pos;
+				s.len = len;
+			}
+			int c = rd(r);
+			if (c < 0 || c == q) break;
 			if (c == '&') put_entity_or_literal(r, &s);
 			else sink_byte(&s, (char)c);
 		}

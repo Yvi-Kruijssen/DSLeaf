@@ -21,14 +21,20 @@ size_t record_append(uint8_t *buf, size_t len, size_t cap, const TextItem *item)
 	size_t need;
 	switch (item->kind) {
 	case TEXT_WORD: {
-		size_t n = strlen(item->text);
+		// The length comes with the word, and its few bytes are copied in a loop: a strlen and a memcpy call for
+		// every word of a book were a few per cent of counting its pages on the DS (decision 120).
+		size_t n = (size_t)item->text_len;
+		if (n == 0) { // not given: counted (up to one more than a word may have)
+			while (n <= TEXTX_WORD_MAX && item->text[n]) n++;
+		}
 		if (n == 0 || n > TEXTX_WORD_MAX) return 0;
 		need = 3 + n;
 		if (cap - len < need) return 0;
-		buf[len] = REC_WORD;
-		buf[len + 1] = item->space_before ? REC_FLAG_SPACE : 0;
-		buf[len + 2] = (uint8_t)n;
-		memcpy(buf + len + 3, item->text, n);
+		uint8_t *out = buf + len;
+		out[0] = REC_WORD;
+		out[1] = item->space_before ? REC_FLAG_SPACE : 0;
+		out[2] = (uint8_t)n;
+		for (size_t i = 0; i < n; i++) out[3 + i] = (uint8_t)item->text[i];
 		return need;
 	}
 	case TEXT_BLOCK:
@@ -160,18 +166,22 @@ static bool start_line(State *s, uint32_t offset, int skip) {
 
 // Turns a UTF-8 word into glyphs. Returns how many.
 static int to_glyphs(const uint8_t *text, int bytes, Glyph *out, int scripts) {
-	const char *p = (const char *)text;
-	const char *end = p + bytes;
+	const uint8_t *p = text;
+	const uint8_t *end = p + bytes;
 	int n = 0;
 	while (p < end && n + 3 <= GLYPHS_MAX) {
-		uint8_t c = (uint8_t)*p;
+		uint8_t c = *p;
 		if (c >= 0x20 && c < 0x7F) { // plain ASCII is its own glyph: most of an English book (decision 114)
 			out[n++] = c;
 			p++;
 			continue;
 		}
+		// The decoder moves a pointer of its own: were it given the address of `p`, `p` would be kept in memory and
+		// stored for every byte of the loop above (decision 120).
+		const char *q = (const char *)p;
 		Glyph g[3];
-		int count = text_utf8_next_ext(&p, g, scripts);
+		int count = text_utf8_next_ext(&q, g, scripts);
+		p = (const uint8_t *)q;
 		for (int i = 0; i < count; i++) out[n++] = g[i];
 	}
 	return n;

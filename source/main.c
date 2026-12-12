@@ -60,11 +60,18 @@ static int toc_here;     // the entry the reader is in, or -1
 // once a frame, so a step has to stay short (decision 113).
 #define COUNT_CHAIN_LINES 70
 #define SAVE_COUNTS_FRAMES 300 // idle frames (5 s) before new counts are saved
-#define PREFETCH_AFTER_FRAMES 15 // idle frames (0.25 s) before the next picture is decoded ahead of time (decision 115)
+// Idle frames before the next picture is decoded ahead of time (decision 115). It was 15 (0.25 s), so that paging
+// quickly did not start a picture on every page only to throw it away; a stopped picture is now kept and continued
+// (decision 122), so the work can begin at once.
+#define PREFETCH_AFTER_FRAMES 3
 static int idle_frames;
 static bool counting_done;     // every chapter is known, or counting is not possible
 static uint16_t page_counts[PAGECACHE_CHAPTERS_MAX];
-static void load_page_counts(void);
+typedef struct {
+	const char *path;
+	uint32_t size;
+} SavedBook;
+static void load_page_counts(Reader *r, void *user);
 static AppScreen current = SCREEN_MAIN_MENU;
 static bool box_visible;
 static bool save_failed;
@@ -175,8 +182,11 @@ static bool open_book(const char *path) {
 	bool resume = known && marks.has_last;
 
 	text_cjk_missed_reset();
-	EpubResult result = reader_open(&reader, path, resume ? marks.last_chapter : 0, resume ? marks.last_offset : 0,
-	                                cols, rows, dual_screen() ? 2 : 1, &style);
+	// The saved page counts are taken while the book opens: they also say which chapters have no text, which then
+	// need not be looked for on the card (decision 120).
+	SavedBook saved = { path, book_id };
+	EpubResult result = reader_open_saved(&reader, path, resume ? marks.last_chapter : 0, resume ? marks.last_offset : 0,
+	                                      cols, rows, dual_screen() ? 2 : 1, &style, load_page_counts, &saved);
 	if (result != EPUB_OK) {
 		show_error(path, result);
 		return false;
@@ -188,7 +198,6 @@ static bool open_book(const char *path) {
 	book_finished = finished_has(finished_text, path);
 	checked_chapter = -1; // a new book: the place is looked at again
 	book_size = book_id;
-	load_page_counts();
 	idle_frames = 0;
 	counting_done = false;
 	turns_unsaved = 0;
@@ -222,12 +231,14 @@ static bool save_position(void) {
 	return ok;
 }
 
-// Loads the saved page counts of the open book, if they are for this page layout.
-static void load_page_counts(void) {
-	int n = reader.book.chapter_count;
-	PageLayout layout = { reader.cols, reader.rows, reader.style.paragraph_gap, reader.style.paragraph_indent, reader.style.scripts };
-	if (n > 0 && n <= PAGECACHE_CHAPTERS_MAX && pagecache_load(book_path, book_size, &layout, page_counts, n)) {
-		reader_import_pages(&reader, page_counts, n);
+// Loads the saved page counts of the book being opened (a SavedBook), if they are for this page layout: called by
+// reader_open_saved.
+static void load_page_counts(Reader *r, void *user) {
+	const SavedBook *book = user;
+	int n = r->book.chapter_count;
+	PageLayout layout = { r->cols, r->rows, r->style.paragraph_gap, r->style.paragraph_indent, r->style.scripts };
+	if (n > 0 && n <= PAGECACHE_CHAPTERS_MAX && pagecache_load(book->path, book->size, &layout, page_counts, n)) {
+		reader_import_pages(r, page_counts, n);
 	}
 }
 
@@ -585,15 +596,23 @@ static bool key_is_down(void *user) {
 	return (keysCurrent() & (KEY_TOUCH | KEY_X | KEY_Y | 0x03FF)) != 0;
 }
 
-// Decodes the next picture into the picture cache while the reader is idle, so that its page comes up at once
-// (decision 115). Does nothing when there is no next picture or it is in the cache already.
+// Decodes the next pictures into the picture cache while the reader is idle, so that their pages come up at once
+// (decisions 115 and 121): the first of the next two that is not in the cache yet. The second is only started once the
+// first is there (a picture that cannot be decoded stays first, and the two are not tried in turn in every frame).
+// Does nothing when there is no next picture or they are in the cache already. The cache keeps four, so the picture
+// shown and the next two fit.
+#define PREFETCH_AHEAD 2
 static void prefetch_picture(void) {
 	if (key_is_down(NULL)) return; // (a key that is held and does nothing here would start it again in every frame)
-	const CtImage *next = reader_next_picture(&reader);
-	if (!next) return;
+	const CtImage *next[PREFETCH_AHEAD];
+	int count = reader_next_pictures(&reader, next, PREFETCH_AHEAD);
 	int x, y, w, h;
 	render_picture_area(&x, &y, &w, &h);
-	picture_prefetch(&reader.book, next, w, h, key_is_down, NULL);
+	for (int i = 0; i < count; i++) {
+		if (picture_cached(next[i], w, h)) continue;
+		picture_prefetch(&reader.book, next[i], w, h, key_is_down, NULL);
+		return;
+	}
 }
 
 int main(void) {

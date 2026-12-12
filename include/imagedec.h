@@ -30,6 +30,7 @@ typedef enum {
 	DEC_BAD,         // damaged or truncated
 	DEC_MEMORY,
 	DEC_STOPPED,     // the sink asked to stop
+	DEC_MORE,        // decoding in steps: not finished, call the step function again (decision 122)
 } DecResult;
 
 // `info` comes from image_probe. `want_w` and `want_h` are the size the picture will be shown
@@ -37,5 +38,22 @@ typedef enum {
 DecResult png_decode(ImageReadFn read, void *read_user, const ImageInfo *info, const ImageSink *sink);
 DecResult jpeg_decode(ImageReadFn read, void *read_user, const ImageInfo *info, int want_w, int want_h,
                       const ImageSink *sink);
+
+// The same, in steps, so that a picture can be decoded a piece at a time with other work in between (decision 122).
+// ..._begin reads the header, gives the sink the size (`begin`) and returns DEC_MORE with the job in `*job`, or why it
+// failed (then `*job` is NULL). Each ..._step decodes a piece (a row of blocks of a JPEG, up to 8 rows of a PNG) and
+// hands the rows it completes to the sink: DEC_MORE while there is more, DEC_OK at the end, or why it stopped; after
+// anything but DEC_MORE it must not be called again. ..._end frees the job (NULL is allowed), finished or not. The read
+// function is called only from these, and the job keeps a copy of the sink. The rows are those of the ..._decode
+// functions, which are made of these.
+typedef struct JpegJob JpegJob;
+typedef struct PngJob PngJob;
+DecResult jpeg_begin(JpegJob **job, ImageReadFn read, void *read_user, const ImageInfo *info, int want_w, int want_h,
+                     const ImageSink *sink);
+DecResult jpeg_step(JpegJob *job);
+void jpeg_end(JpegJob *job);
+DecResult png_begin(PngJob **job, ImageReadFn read, void *read_user, const ImageInfo *info, const ImageSink *sink);
+DecResult png_step(PngJob *job);
+void png_end(PngJob *job);
 
 #endif

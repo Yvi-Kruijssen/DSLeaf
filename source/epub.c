@@ -503,7 +503,8 @@ bool epub_chapter_has_text(Epub *book, int index) {
 	return found;
 }
 
-bool epub_chapter_lead_image(Epub *book, int index, char *path, size_t cap, ImageInfo *info) {
+bool epub_chapter_lead_image(Epub *book, int index, char *path, size_t cap, ImageInfo *info, bool *alone) {
+	if (alone) *alone = false;
 	if (book->txt || !epub_chapter_open(book, index, &probe)) return false;
 	EpubChapter *chapter = &probe;
 
@@ -514,6 +515,22 @@ bool epub_chapter_lead_image(Epub *book, int index, char *path, size_t cap, Imag
 		if (item.kind == TEXT_IMAGE && epub_image_info(book, index, item.text, path, cap, info) && image_wanted(info->width, info->height)) {
 			found = true;
 		}
+	}
+	if (found && alone) {
+		// Anything after it that gets a page: a word, or another picture big enough.
+		bool more = false;
+		while (!more && epub_chapter_next(chapter, &item) && item.kind != TEXT_END) {
+			if (item.kind == TEXT_WORD) more = true;
+			if (item.kind == TEXT_IMAGE) {
+				char other[EPUB_PATH_MAX];
+				ImageInfo other_info;
+				if (epub_image_info(book, index, item.text, other, sizeof other, &other_info) &&
+				    image_wanted(other_info.width, other_info.height)) {
+					more = true;
+				}
+			}
+		}
+		*alone = !more;
 	}
 	epub_chapter_close(chapter);
 	return found;

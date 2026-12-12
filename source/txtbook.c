@@ -516,6 +516,7 @@ bool txt_chapter_next(EpubChapter *chapter, TextItem *item) {
 				}
 				memcpy(item->text, s->word, n);
 				item->text[n] = '\0';
+				item->text_len = (int)n;
 				item->kind = TEXT_WORD;
 				item->space_before = s->first_in_piece ? s->first_space : !s->glue_cut;
 				s->first_in_piece = false;

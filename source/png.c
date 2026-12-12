@@ -163,20 +163,20 @@ static void to_rgb(const Header *h, const uint8_t *raw, int w, uint8_t *rgb) {
 			memcpy(rgb, raw, (size_t)w * 3);
 		}
 		break;
-	case 3: // palette
-		for (int x = 0; x < w; x++, rgb += 3) {
-			int idx = depth == 8 ? raw[x] : (raw[x >> per_shift] >> ((per_mask - (x & per_mask)) * depth)) & mask;
-			if (idx >= h->palette_count) idx = 0;
-			const uint8_t *c = h->palette[idx];
-			int a = h->trans[idx];
-			if (a == 255) {
+	case 3: // palette: its colours are final already (png_decode), and all 256 entries are filled
+		if (depth == 8) {
+			for (int x = 0; x < w; x++, rgb += 3) {
+				const uint8_t *c = h->palette[raw[x]];
 				rgb[0] = c[0];
 				rgb[1] = c[1];
 				rgb[2] = c[2];
-			} else {
-				rgb[0] = on_white(c[0], a);
-				rgb[1] = on_white(c[1], a);
-				rgb[2] = on_white(c[2], a);
+			}
+		} else {
+			for (int x = 0; x < w; x++, rgb += 3) {
+				const uint8_t *c = h->palette[(raw[x >> per_shift] >> ((per_mask - (x & per_mask)) * depth)) & mask];
+				rgb[0] = c[0];
+				rgb[1] = c[1];
+				rgb[2] = c[2];
 			}
 		}
 		break;
@@ -246,160 +246,215 @@ static const uint8_t adam_y0[7] = { 0, 0, 4, 0, 2, 0, 1 };
 static const uint8_t adam_dx[7] = { 8, 8, 4, 4, 2, 2, 1 };
 static const uint8_t adam_dy[7] = { 8, 8, 8, 4, 4, 2, 2 };
 
-DecResult png_decode(ImageReadFn read, void *read_user, const ImageInfo *info, const ImageSink *sink) {
-	if (info->kind != IMAGE_PNG) return DEC_BAD;
+// A picture being decoded, between the steps (decision 122): what png_decode kept in local variables.
+struct PngJob {
 	Header h;
-	memset(&h, 0, sizeof h);
-	h.width = (int)info->width;
-	h.height = (int)info->height;
-	h.depth = info->bit_depth;
-	h.ctype = info->color_type;
-	if (h.width <= 0 || h.height <= 0 || h.width > 16384 || h.height > 16384) return DEC_UNSUPPORTED;
-	switch (h.ctype) {
-	case 0: h.channels = 1; break;
-	case 2: h.channels = 3; break;
-	case 3: h.channels = 1; break;
-	case 4: h.channels = 2; break;
-	case 6: h.channels = 4; break;
-	default: return DEC_UNSUPPORTED;
-	}
-	if (h.depth != 1 && h.depth != 2 && h.depth != 4 && h.depth != 8 && h.depth != 16) return DEC_UNSUPPORTED;
-	h.bpp = (h.channels * h.depth + 7) / 8;
-	memset(h.trans, 255, sizeof h.trans);
+	Source *s;
+	Inflate *z;
+	ImageSink sink;
+	uint8_t *raw, *prev, *rgb, *full;
+	int max_row;
+	bool interlaced;
+	int pass, py; // interlaced: the pass and its row decoded next; pass 7 is the delivery of the whole picture
+	int y;        // the next row given to the sink
+};
 
-	Source *s = calloc(1, sizeof *s);
-	if (!s) return DEC_MEMORY;
+void png_end(PngJob *j) {
+	if (!j) return;
+	free(j->full);
+	free(j->rgb);
+	free(j->raw);
+	free(j->prev);
+	free(j->z);
+	free(j->s);
+	free(j);
+}
+
+DecResult png_begin(PngJob **out, ImageReadFn read, void *read_user, const ImageInfo *info, const ImageSink *sink) {
+	*out = NULL;
+	if (info->kind != IMAGE_PNG) return DEC_BAD;
+	PngJob *j = calloc(1, sizeof *j);
+	if (!j) return DEC_MEMORY;
+	j->sink = *sink;
+	Header *h = &j->h;
+	DecResult result = DEC_BAD;
+	h->width = (int)info->width;
+	h->height = (int)info->height;
+	h->depth = info->bit_depth;
+	h->ctype = info->color_type;
+	if (h->width <= 0 || h->height <= 0 || h->width > 16384 || h->height > 16384) { result = DEC_UNSUPPORTED; goto fail; }
+	switch (h->ctype) {
+	case 0: h->channels = 1; break;
+	case 2: h->channels = 3; break;
+	case 3: h->channels = 1; break;
+	case 4: h->channels = 2; break;
+	case 6: h->channels = 4; break;
+	default: { result = DEC_UNSUPPORTED; goto fail; }
+	}
+	if (h->depth != 1 && h->depth != 2 && h->depth != 4 && h->depth != 8 && h->depth != 16) {
+		result = DEC_UNSUPPORTED;
+		goto fail;
+	}
+	h->bpp = (h->channels * h->depth + 7) / 8;
+	memset(h->trans, 255, sizeof h->trans);
+
+	Source *s = j->s = calloc(1, sizeof *s);
+	if (!s) { result = DEC_MEMORY; goto fail; }
 	s->read = read;
 	s->user = read_user;
 
 	// Skip the signature and IHDR, and find the palette and transparency before the data.
-	DecResult result = DEC_BAD;
-	Inflate *z = NULL;
-	uint8_t *raw = NULL, *prev = NULL, *rgb = NULL, *full = NULL;
-	if (!src_skip(s, 8)) goto done;
+	if (!src_skip(s, 8)) goto fail;
 	for (;;) {
 		uint32_t len;
-		if (!src_u32(s, &len)) goto done;
+		if (!src_u32(s, &len)) goto fail;
 		uint8_t type[4];
 		for (int i = 0; i < 4; i++) {
 			int b = src_byte(s);
-			if (b < 0) goto done;
+			if (b < 0) goto fail;
 			type[i] = (uint8_t)b;
 		}
 		if (memcmp(type, "IDAT", 4) == 0) {
 			s->chunk_left = len;
 			break;
 		}
-		if (memcmp(type, "IEND", 4) == 0) goto done;
+		if (memcmp(type, "IEND", 4) == 0) goto fail;
 		if (memcmp(type, "PLTE", 4) == 0 && len % 3 == 0 && len <= 768) {
-			h.palette_count = (int)(len / 3);
+			h->palette_count = (int)(len / 3);
 			for (uint32_t i = 0; i < len; i++) {
 				int b = src_byte(s);
-				if (b < 0) goto done;
-				h.palette[i / 3][i % 3] = (uint8_t)b;
+				if (b < 0) goto fail;
+				h->palette[i / 3][i % 3] = (uint8_t)b;
 			}
-			if (!src_skip(s, 4)) goto done;
-		} else if (memcmp(type, "tRNS", 4) == 0 && h.ctype == 3 && len <= 256) {
+			if (!src_skip(s, 4)) goto fail;
+		} else if (memcmp(type, "tRNS", 4) == 0 && h->ctype == 3 && len <= 256) {
 			for (uint32_t i = 0; i < len; i++) {
 				int b = src_byte(s);
-				if (b < 0) goto done;
-				h.trans[i] = (uint8_t)b;
+				if (b < 0) goto fail;
+				h->trans[i] = (uint8_t)b;
 			}
-			if (!src_skip(s, 4)) goto done;
-		} else if (memcmp(type, "tRNS", 4) == 0 && h.ctype == 0 && len == 2) {
+			if (!src_skip(s, 4)) goto fail;
+		} else if (memcmp(type, "tRNS", 4) == 0 && h->ctype == 0 && len == 2) {
 			int hi = src_byte(s), lo = src_byte(s);
-			if (hi < 0 || lo < 0) goto done;
-			h.have_trns_grey = h.depth < 16;
-			h.trns_grey = (hi << 8) | lo;
-			if (!src_skip(s, 4)) goto done;
+			if (hi < 0 || lo < 0) goto fail;
+			h->have_trns_grey = h->depth < 16;
+			h->trns_grey = (hi << 8) | lo;
+			if (!src_skip(s, 4)) goto fail;
 		} else if (!src_skip(s, len + 4)) {
-			goto done;
+			goto fail;
 		}
 	}
-	if (h.ctype == 3 && h.palette_count == 0) goto done;
+	if (h->ctype == 3 && h->palette_count == 0) goto fail;
+	if (h->ctype == 3) {
+		// The colours of the palette are made final once: put on white where they are transparent, and an index past the
+		// end of the palette shows entry 0, as before. A pixel is then one lookup (decision 120): the transparency and the
+		// end were looked at for every pixel, and that was a third of the time of a palette picture on the DS.
+		for (int i = 0; i < h->palette_count; i++) {
+			int a = h->trans[i];
+			if (a != 255) for (int c = 0; c < 3; c++) h->palette[i][c] = on_white(h->palette[i][c], a);
+		}
+		for (int i = h->palette_count; i < 256; i++) for (int c = 0; c < 3; c++) h->palette[i][c] = h->palette[0][c];
+	}
 
 	// The two byte zlib header comes first in the compressed data.
 	// (Read like the data, so that it may be spread over two chunks: found by tpn.c, decision 114.)
 	uint8_t zlib_header[2];
 	s->zlib_header_done = true;
-	if (idat_read(s, zlib_header, 2) != 2) goto done;
+	if (idat_read(s, zlib_header, 2) != 2) goto fail;
 
-	z = malloc(sizeof *z);
-	int max_row = row_bytes(&h, h.width) + 1;
-	raw = malloc((size_t)max_row);
-	prev = calloc(1, (size_t)max_row);
-	rgb = malloc((size_t)h.width * 3);
-	if (!z || !raw || !prev || !rgb) {
+	j->z = malloc(sizeof *j->z);
+	j->max_row = row_bytes(h, h->width) + 1;
+	j->raw = malloc((size_t)j->max_row);
+	j->prev = calloc(1, (size_t)j->max_row);
+	j->rgb = malloc((size_t)h->width * 3);
+	if (!j->z || !j->raw || !j->prev || !j->rgb) {
 		result = DEC_MEMORY;
-		goto done;
+		goto fail;
 	}
-	inflate_init(z, idat_read, s);
+	inflate_init(j->z, idat_read, s);
 
-	bool interlaced = info->progressive;
-	if (!sink->begin(sink->user, h.width, h.height)) {
+	j->interlaced = info->progressive;
+	if (j->interlaced) {
+		// Adam7: the passes are decoded into a whole RGB picture, then delivered. Only for pictures small enough to hold.
+		if ((size_t)h->width * (size_t)h->height * 3 > 600 * 1024) {
+			result = DEC_UNSUPPORTED;
+			goto fail;
+		}
+		j->full = malloc((size_t)h->width * (size_t)h->height * 3);
+		if (!j->full) {
+			result = DEC_MEMORY;
+			goto fail;
+		}
+	}
+	if (!j->sink.begin(j->sink.user, h->width, h->height)) {
 		result = DEC_STOPPED;
-		goto done;
+		goto fail;
 	}
+	*out = j;
+	return DEC_MORE;
 
-	if (!interlaced) {
-		int bytes = row_bytes(&h, h.width);
-		for (int y = 0; y < h.height; y++) {
-			if (!inflate_exact(z, raw, (size_t)bytes + 1)) goto done;
-			if (!unfilter(raw + 1, prev + 1, bytes, h.bpp, raw[0])) goto done;
-			to_rgb(&h, raw + 1, h.width, rgb);
-			if (!sink->row(sink->user, y, rgb)) {
-				result = DEC_STOPPED;
-				goto done;
-			}
-			uint8_t *t = prev; prev = raw; raw = t;
-		}
-		result = DEC_OK;
-		goto done;
-	}
+fail:
+	png_end(j);
+	return result;
+}
 
-	// Adam7: the passes are decoded into a whole RGB picture, then delivered. Only for
-	// pictures small enough to hold.
-	if ((size_t)h.width * (size_t)h.height * 3 > 600 * 1024) {
-		result = DEC_UNSUPPORTED;
-		goto done;
-	}
-	full = malloc((size_t)h.width * (size_t)h.height * 3);
-	if (!full) {
-		result = DEC_MEMORY;
-		goto done;
-	}
-	for (int pass = 0; pass < 7; pass++) {
-		int pw = (h.width - adam_x0[pass] + adam_dx[pass] - 1) / adam_dx[pass];
-		int ph = (h.height - adam_y0[pass] + adam_dy[pass] - 1) / adam_dy[pass];
-		if (pw <= 0 || ph <= 0) continue;
-		int bytes = row_bytes(&h, pw);
-		memset(prev, 0, (size_t)max_row);
-		for (int py = 0; py < ph; py++) {
-			if (!inflate_exact(z, raw, (size_t)bytes + 1)) goto done;
-			if (!unfilter(raw + 1, prev + 1, bytes, h.bpp, raw[0])) goto done;
-			to_rgb(&h, raw + 1, pw, rgb);
-			int y = adam_y0[pass] + py * adam_dy[pass];
-			for (int px = 0; px < pw; px++) {
-				int x = adam_x0[pass] + px * adam_dx[pass];
-				memcpy(full + ((size_t)y * (size_t)h.width + (size_t)x) * 3, rgb + px * 3, 3);
-			}
-			uint8_t *t = prev; prev = raw; raw = t;
-		}
-	}
-	for (int y = 0; y < h.height; y++) {
-		if (!sink->row(sink->user, y, full + (size_t)y * (size_t)h.width * 3)) {
-			result = DEC_STOPPED;
-			goto done;
-		}
-	}
-	result = DEC_OK;
+// Rows of a picture that is not interlaced decoded in one piece (about 6 ms for the biggest PNG of the test books).
+#define PNG_STEP_ROWS 8
 
-done:
-	free(full);
-	free(rgb);
-	free(raw);
-	free(prev);
-	free(z);
-	free(s);
+DecResult png_step(PngJob *j) {
+	if (!j->interlaced) {
+		// The header, with the palette that every pixel is looked up in, is copied to the stack for the piece: there it
+		// is in the DS's fast memory, as it was when png_decode was one function (in the job it made palette pictures
+		// 5 per cent slower, decision 122).
+		Header local = j->h;
+		const Header *h = &local;
+		int bytes = row_bytes(h, h->width);
+		for (int k = 0; k < PNG_STEP_ROWS && j->y < h->height; k++) {
+			if (!inflate_exact(j->z, j->raw, (size_t)bytes + 1)) return DEC_BAD;
+			if (!unfilter(j->raw + 1, j->prev + 1, bytes, h->bpp, j->raw[0])) return DEC_BAD;
+			to_rgb(h, j->raw + 1, h->width, j->rgb);
+			int y = j->y++;
+			if (!j->sink.row(j->sink.user, y, j->rgb)) return DEC_STOPPED;
+			uint8_t *t = j->prev; j->prev = j->raw; j->raw = t;
+		}
+		return j->y >= h->height ? DEC_OK : DEC_MORE;
+	}
+	const Header *h = &j->h;
+
+	// Adam7: one row of a pass, or, after the seven, one row of the whole picture given to the sink.
+	while (j->pass < 7) {
+		int pass = j->pass;
+		int pw = (h->width - adam_x0[pass] + adam_dx[pass] - 1) / adam_dx[pass];
+		int ph = (h->height - adam_y0[pass] + adam_dy[pass] - 1) / adam_dy[pass];
+		if (pw <= 0 || ph <= 0 || j->py >= ph) { // an empty pass, or the end of one
+			j->pass++;
+			j->py = 0;
+			memset(j->prev, 0, (size_t)j->max_row);
+			continue;
+		}
+		int bytes = row_bytes(h, pw);
+		if (!inflate_exact(j->z, j->raw, (size_t)bytes + 1)) return DEC_BAD;
+		if (!unfilter(j->raw + 1, j->prev + 1, bytes, h->bpp, j->raw[0])) return DEC_BAD;
+		to_rgb(h, j->raw + 1, pw, j->rgb);
+		int y = adam_y0[pass] + j->py * adam_dy[pass];
+		for (int px = 0; px < pw; px++) {
+			int x = adam_x0[pass] + px * adam_dx[pass];
+			memcpy(j->full + ((size_t)y * (size_t)h->width + (size_t)x) * 3, j->rgb + px * 3, 3);
+		}
+		uint8_t *t = j->prev; j->prev = j->raw; j->raw = t;
+		j->py++;
+		return DEC_MORE;
+	}
+	if (j->y >= h->height) return DEC_OK;
+	int y = j->y++;
+	if (!j->sink.row(j->sink.user, y, j->full + (size_t)y * (size_t)h->width * 3)) return DEC_STOPPED;
+	return j->y >= h->height ? DEC_OK : DEC_MORE;
+}
+
+DecResult png_decode(ImageReadFn read, void *read_user, const ImageInfo *info, const ImageSink *sink) {
+	PngJob *j;
+	DecResult result = png_begin(&j, read, read_user, info, sink);
+	while (result == DEC_MORE) result = png_step(j);
+	png_end(j);
 	return result;
 }
