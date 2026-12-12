@@ -5,13 +5,11 @@
 #include "reader.h"
 
 // Made-up numbers for the status row: pages 123 and 124 of 1234, 10 per cent.
-static void draw_page(const Preview *p, int index, Screen screen, FooterInfo footer, bool show_percent) {
+static void draw_page(const Preview *p, int index, Screen screen, FooterInfo footer, bool show_percent, bool justify) {
 	int margin = (render_cols() - p->cols) / 2;
 	const Page *page = &p->page[index];
 	render_clear(screen);
-	for (int l = 0; l < page->line_count; l++) {
-		for (int k = 0; k < page->line[l].len; k++) render_putc(screen, margin + k, l, page->line[l].glyph[k], STYLE_NORMAL);
-	}
+	for (int l = 0; l < page->line_count; l++) reader_draw_line(screen, margin, l, &page->line[l], p->cols, justify);
 
 	// The status row as the reader draws it: the page number and/or the percentage at the right.
 	char page_text[16], right[40], l[48], r[48];
@@ -21,11 +19,11 @@ static void draw_page(const Preview *p, int index, Screen screen, FooterInfo foo
 	if (r[0]) render_puts(screen, margin + p->cols - (int)strlen(r), p->rows, r, STYLE_DIM);
 }
 
-void preview_draw(const Preview *p, FooterInfo footer) {
+void preview_draw(const Preview *p, FooterInfo footer, bool justify) {
 	if (p->pages == 2) {
-		draw_page(p, 0, SCREEN_TOP, footer, false);       // the top screen has the page number only,
-		draw_page(p, 1, SCREEN_BOTTOM, footer, true);     // the bottom one the percentage as well, like when reading
+		draw_page(p, 0, SCREEN_TOP, footer, false, justify);       // the top screen has the page number only,
+		draw_page(p, 1, SCREEN_BOTTOM, footer, true, justify);     // the bottom one the percentage as well, like when reading
 	} else {
-		draw_page(p, 0, SCREEN_BOTTOM, footer, true);
+		draw_page(p, 0, SCREEN_BOTTOM, footer, true, justify);
 	}
 }

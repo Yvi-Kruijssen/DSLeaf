@@ -58,6 +58,9 @@ typedef struct {
 	CtImage lead;
 	bool lead2_found;               // when that chapter is only that picture: the picture the chapter after it starts
 	CtImage lead2;                  // with, if any (decision 121)
+
+	bool justify;                   // set the lines justified when drawing (decision 124); the caller sets it after
+	                                // opening the book, and it does not change the layout or the page counts
 } Reader;
 
 // Page size for a font: the grid minus `margin` columns on each side, and minus
@@ -221,5 +224,10 @@ const CtImage *reader_next_picture(Reader *r);
 // top screen and the second on the bottom one. Otherwise one page is drawn on
 // the bottom screen. Returns true when it drew.
 bool reader_draw(Reader *r, bool dual, const BookMarks *marks, FooterInfo footer);
+
+// Draws a line of a page with its first cell at column `col`: justified when `justify` is set, the line may be (see
+// layout_justify) and the font is drawn pixel by pixel; otherwise cell by cell as laid out (decision 124). `cols` is
+// the width of the text. The reader and the sample page in Settings share it.
+void reader_draw_line(Screen screen, int col, int row, const LayoutLine *line, int cols, bool justify);
 
 #endif

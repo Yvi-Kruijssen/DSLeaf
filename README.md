@@ -18,6 +18,7 @@ DSLeaf is an e-reader for the Nintendo DS that reads EPUB and plain text books f
 - **Dual-screen and single-screen modes**, chosen in Settings. Single-screen mode draws everything on the bottom screen.
 - **One page per screen**: two pages at once in dual-screen mode, one page in single-screen mode.
 - **Rotated reading mode** for holding the device sideways like a book.
+- **Justified text** (a setting, on by default, with pixel fonts such as the built-in 6x12): the lines of a paragraph end flush at the right edge.
 - **English hyphenation** at line ends (a setting), with the TeX patterns, and text files in the old Chinese, Japanese, Korean and Cyrillic encodings (GBK, Big5, Shift-JIS, EUC-KR, Windows-1251).
 - **Greek and Cyrillic** in the built-in 6x12 font, and **Chinese, Japanese and Korean** with an optional font file on the SD card (made from a BDF font with `tools/bdf2cjk.py`).
 - **Bitmap fonts**: the built-in 8x8 font is [font8x8](https://github.com/dhepper/font8x8) (public domain) and a 6x12 font (from Terminus Font, SIL Open Font License) is built in too. Extra fonts up to 8x16 can be put in a `Fonts` folder on the SD card, with a converter script in `tools/`.

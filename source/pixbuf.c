@@ -58,8 +58,13 @@ static void glyph_bits(const Font *font, Glyph glyph, GlyphBits *g) {
 
 void pix_draw_glyph(uint8_t *fb, const Font *font, bool rotated, int col, int row, Glyph glyph,
                     uint8_t value) {
+	pix_draw_glyph_shifted(fb, font, rotated, col, row, 0, glyph, value);
+}
+
+void pix_draw_glyph_shifted(uint8_t *fb, const Font *font, bool rotated, int col, int row, int dx, Glyph glyph,
+                            uint8_t value) {
 	int cols = pix_cols(font, rotated), rows = pix_rows(font, rotated);
-	if (col < 0 || col >= cols || row < 0 || row >= rows || glyph == GLYPH_FILL) return;
+	if (col < 0 || col >= cols || row < 0 || row >= rows || glyph == GLYPH_FILL || dx < 0) return;
 
 	int w = font->width, p = pitch(font);
 	GlyphBits g;
@@ -67,11 +72,15 @@ void pix_draw_glyph(uint8_t *fb, const Font *font, bool rotated, int col, int ro
 	int span = g.cells;
 	if (col + span > cols) span = cols - col; // a wide character at the end of a line loses its right half
 	int cw = w * span; // pixels wide of the cells the glyph covers
+	// Where it starts along the line, in pixels from the start of the grid; a glyph moved past the end is cut there.
+	int at = col * w + dx;
+	if (at >= cols * w) return;
+	if (at + cw > cols * w) cw = cols * w - at;
 
 	// The cells are cleared first, so a space really erases what was there. This
 	// is how overlays such as a menu box cover the page underneath.
 	if (!rotated) {
-		int cx = (PIX_W - cols * w) / 2 + col * w;
+		int cx = (PIX_W - cols * w) / 2 + at;
 		int cy = safe(font) + (avail(font) - rows * p) / 2 + row * p;
 		for (int py = 0; py < p; py++) {
 			for (int px = 0; px < cw; px++) fb[(cy + py) * PIX_W + cx + px] = 0;
@@ -79,14 +88,14 @@ void pix_draw_glyph(uint8_t *fb, const Font *font, bool rotated, int col, int ro
 	} else {
 		int xs0 = (PIX_W - rows * p) / 2, ys0 = safe(font) + (avail(font) - cols * w) / 2;
 		for (int px = 0; px < cw; px++) {
-			for (int py = 0; py < p; py++) fb[(ys0 + col * w + px) * PIX_W + xs0 + (rows * p - 1 - (row * p + py))] = 0;
+			for (int py = 0; py < p; py++) fb[(ys0 + at + px) * PIX_W + xs0 + (rows * p - 1 - (row * p + py))] = 0;
 		}
 	}
 
 	int gw = g.width < cw ? g.width : cw;
 	if (!rotated) {
 		// The grid is centred, which leaves a few spare pixels around it.
-		int x0 = (PIX_W - cols * w) / 2 + col * w;
+		int x0 = (PIX_W - cols * w) / 2 + at;
 		int y0 = safe(font) + (avail(font) - rows * p) / 2 + row * p;
 		for (int py = 0; py < g.height; py++) {
 			uint8_t *line = fb + (y0 + g.top + py) * PIX_W + x0;
@@ -107,7 +116,7 @@ void pix_draw_glyph(uint8_t *fb, const Font *font, bool rotated, int col, int ro
 		int sx = xs + (page_h - 1 - page_y);
 		for (int px = 0; px < gw; px++) {
 			if (!((g.rows[py] >> px) & 1)) continue;
-			fb[(ys + col * w + px) * PIX_W + sx] = value;
+			fb[(ys + at + px) * PIX_W + sx] = value;
 		}
 	}
 }

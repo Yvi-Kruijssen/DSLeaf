@@ -150,6 +150,13 @@ void render_present(Screen screen);
 // Draws one glyph (a Latin-1 code). Cells outside the grid are ignored.
 void render_putc(Screen screen, int col, int row, Glyph glyph, Style style);
 
+// Justified text (decision 124): the width in pixels of a cell when the font is drawn pixel by pixel, so that a glyph
+// can be moved by single pixels with render_putc_shifted; 0 for the tile fonts, which stay on their grid.
+int render_shift_unit(void);
+
+// render_putc with the glyph moved `dx` pixels along the line (pixel fonts; a tile font ignores `dx`).
+void render_putc_shifted(Screen screen, int col, int row, int dx, Glyph glyph, Style style);
+
 // Draws a Latin-1 string on one row, clipped at the right edge.
 // Returns the column after the last character drawn.
 int render_puts(Screen screen, int col, int row, const char *str, Style style);

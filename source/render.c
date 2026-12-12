@@ -303,6 +303,18 @@ void render_putc(Screen screen, int col, int row, Glyph glyph, Style style) {
 	map_dirty[screen] = true;
 }
 
+int render_shift_unit(void) { return pixel && font ? font->width : 0; }
+
+void render_putc_shifted(Screen screen, int col, int row, int dx, Glyph glyph, Style style) {
+	if (!pixel || dx == 0) {
+		render_putc(screen, col, row, glyph, style);
+		return;
+	}
+	if (col < 0 || col >= render_cols() || row < 0 || row >= render_rows() || glyph == GLYPH_FILL) return;
+	pix_draw_glyph_shifted(fb[screen], font, rotated, col, row, dx, glyph, (uint8_t)(style * 16 + 1));
+	fb_dirty[screen] = true;
+}
+
 int render_puts(Screen screen, int col, int row, const char *str, Style style) {
 	for (; *str && col < render_cols(); str++, col++) {
 		render_putc(screen, col, row, (uint8_t)*str, style);

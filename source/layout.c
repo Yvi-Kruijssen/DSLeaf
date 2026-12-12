@@ -80,6 +80,7 @@ typedef struct {
 	Glyph cur[LAYOUT_COLS_MAX];
 	int cur_len;
 	int cur_text;      // glyphs of real text on the current line (not indent)
+	int cur_from;      // where its text starts: after the indent and a list item's dash (decision 124)
 	// Where the current line began, in case the page turns out to be full.
 	PageStart line_start;
 } State;
@@ -91,19 +92,24 @@ static void clear_page(Page *page) {
 	page->picture_offset = 0;
 }
 
-static void push_line(State *s, const Glyph *glyphs, int len) {
+static void push_line(State *s, const Glyph *glyphs, int len, bool justify, int text_from) {
 	LayoutLine *l = &s->page->line[s->page->line_count++];
 	memcpy(l->glyph, glyphs, (size_t)len * sizeof(Glyph));
 	l->len = (uint8_t)len;
+	l->justify = justify;
+	l->text_from = (uint8_t)text_from;
 }
 
 static void push_blank(State *s) {
 	LayoutLine *l = &s->page->line[s->page->line_count++];
 	l->len = 0;
+	l->justify = false;
+	l->text_from = 0;
 }
 
-// Ends the line being built. Headings are centred.
-static void finish_line(State *s) {
+// Ends the line being built. Headings are centred. `wrapped` says the line ends because the next word (or the rest
+// of this one) did not fit: such a line of a paragraph, a list item or a quote may be set justified (decision 124).
+static void finish_line(State *s, bool wrapped) {
 	if (s->cur_text == 0) {
 		s->cur_len = 0;
 		return;
@@ -113,9 +119,10 @@ static void finish_line(State *s) {
 		Glyph tmp[LAYOUT_COLS_MAX];
 		for (int i = 0; i < pad; i++) tmp[i] = ' ';
 		memcpy(tmp + pad, s->cur, (size_t)s->cur_len * sizeof(Glyph));
-		push_line(s, tmp, pad + s->cur_len);
+		push_line(s, tmp, pad + s->cur_len, false, 0);
 	} else {
-		push_line(s, s->cur, s->cur_len);
+		bool justify = wrapped && (s->block == BLOCK_PARAGRAPH || s->block == BLOCK_LIST_ITEM || s->block == BLOCK_QUOTE);
+		push_line(s, s->cur, s->cur_len, justify, s->cur_from);
 	}
 	s->cur_len = 0;
 	s->cur_text = 0;
@@ -161,6 +168,7 @@ static bool start_line(State *s, uint32_t offset, int skip) {
 	}
 	s->cur_len = indent;
 	s->cur_text = 0;
+	s->cur_from = indent;
 	return true;
 }
 
@@ -311,7 +319,7 @@ static bool place_word(State *s, uint32_t offset, const Glyph *glyphs, int total
 			}
 			append_glyphs(s, glyphs, pos, end, soft);
 			pos = end;
-			if (pos < total) finish_line(s);
+			if (pos < total) finish_line(s, true);
 			first_piece = false;
 			continue;
 		}
@@ -330,7 +338,7 @@ static bool place_word(State *s, uint32_t offset, const Glyph *glyphs, int total
 			append_glyphs(s, glyphs, pos, end, soft);
 			pos = end;
 		}
-		finish_line(s); // the rest starts the next line
+		finish_line(s, true); // the rest starts the next line
 		first_piece = false;
 	}
 	return true;
@@ -370,7 +378,7 @@ void layout_page(const uint8_t *buf, size_t len, PageStart start, int cols, int 
 
 		switch (r[0]) {
 		case REC_BLOCK: {
-			finish_line(&s);
+			finish_line(&s, false);
 			BlockKind kind = (BlockKind)r[1];
 			// Blank lines before this block: around headings, and between paragraphs.
 			int gap = 0;
@@ -393,7 +401,7 @@ void layout_page(const uint8_t *buf, size_t len, PageStart start, int cols, int 
 				s.cur_len = cols;
 				s.cur_text = cols;
 				s.block = BLOCK_PARAGRAPH; // do not centre it
-				finish_line(&s);
+				finish_line(&s, false);
 				s.first_line = true;
 			}
 			break;
@@ -402,11 +410,11 @@ void layout_page(const uint8_t *buf, size_t len, PageStart start, int cols, int 
 			if (s.cur_text == 0) {
 				if (s.pending_blank < 2) s.pending_blank++; // <br><br> is a blank line
 			} else {
-				finish_line(&s);
+				finish_line(&s, false);
 			}
 			break;
 		case REC_IMAGE:
-			finish_line(&s);
+			finish_line(&s, false);
 			if (page->line_count == 0) {
 				// The picture fills the page. The page after it starts with the next record.
 				page->picture = true;
@@ -444,15 +452,38 @@ void layout_page(const uint8_t *buf, size_t len, PageStart start, int cols, int 
 	if (full) {
 		// The page filled up while starting a line: `next` was set there. The
 		// line being built (if any) is complete, so push it first.
-		finish_line(&s);
+		finish_line(&s, false);
 		return;
 	}
 
-	finish_line(&s);
+	finish_line(&s, false);
 	page->next.offset = (uint32_t)len;
 	page->next.skip = 0;
 	page->next.block = (uint8_t)s.block;
 	page->next.level = (uint8_t)s.level;
 	page->next.continuation = !s.first_line;
 	page->at_end = true;
+}
+
+bool layout_justify(const LayoutLine *line, int cols, int unit, int16_t shift[LAYOUT_COLS_MAX]) {
+	if (!line->justify || unit <= 0) return false;
+	int len = line->len < LAYOUT_COLS_MAX ? line->len : LAYOUT_COLS_MAX;
+	int last = len - 1; // the last glyph that is not a space
+	while (last >= 0 && line->glyph[last] == ' ') last--;
+	if (cols > LAYOUT_COLS_MAX) cols = LAYOUT_COLS_MAX;
+	int room = (cols - (last + 1)) * unit;
+	if (room <= 0) return false;
+	int gaps = 0;
+	for (int k = line->text_from; k < last; k++) gaps += line->glyph[k] == ' ';
+	if (gaps == 0) return false;
+	// The pixels of gap g are room * (g + 1) / gaps - room * g / gaps: as even as can be, and they add up to `room`.
+	int moved = 0, gap = 0;
+	for (int k = 0; k < len; k++) {
+		shift[k] = (int16_t)moved;
+		if (k >= line->text_from && k < last && line->glyph[k] == ' ') {
+			gap++;
+			moved = room * gap / gaps;
+		}
+	}
+	return true;
 }

@@ -9,15 +9,19 @@ static int margin_of(const Reader *r) {
 	return (render_cols() - r->cols) / 2;
 }
 
+void reader_draw_line(Screen screen, int col, int row, const LayoutLine *line, int cols, bool justify) {
+	int16_t shift[LAYOUT_COLS_MAX];
+	if (justify && layout_justify(line, cols, render_shift_unit(), shift)) {
+		for (int k = 0; k < line->len; k++) render_putc_shifted(screen, col + k, row, shift[k], line->glyph[k], STYLE_NORMAL);
+		return;
+	}
+	for (int k = 0; k < line->len; k++) render_putc(screen, col + k, row, line->glyph[k], STYLE_NORMAL);
+}
+
 static void draw_page(const Reader *r, const Page *page, Screen screen) {
 	int margin = margin_of(r);
 	render_clear(screen);
-	for (int l = 0; l < page->line_count; l++) {
-		const LayoutLine *line = &page->line[l];
-		for (int k = 0; k < line->len; k++) {
-			render_putc(screen, margin + k, l, line->glyph[k], STYLE_NORMAL);
-		}
-	}
+	for (int l = 0; l < page->line_count; l++) reader_draw_line(screen, margin, l, &page->line[l], r->cols, r->justify);
 }
 
 // ---- Picture pages (decision 075) ----

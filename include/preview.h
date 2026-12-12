@@ -27,7 +27,8 @@ void preview_build(Preview *p, int cols, int rows, int pages, const LayoutStyle 
 // Draws the pages like the reader does: text, then a status row. It shows what the reading
 // footer would for the Progress setting `footer`, with made-up numbers ("123 / 1234", "10%"),
 // so the effect of the setting can be seen (decision 060).
-// With one page it goes on the bottom screen, with two the first is on top.
-void preview_draw(const Preview *p, FooterInfo footer);
+// With one page it goes on the bottom screen, with two the first is on top. `justify` sets the
+// lines justified, like the reader (decision 124).
+void preview_draw(const Preview *p, FooterInfo footer, bool justify);
 
 #endif

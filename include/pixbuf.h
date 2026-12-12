@@ -30,6 +30,11 @@ int pix_rows(const Font *font, bool rotated);
 void pix_draw_glyph(uint8_t *fb, const Font *font, bool rotated, int col, int row, Glyph glyph,
                     uint8_t value);
 
+// The same, moved `dx` pixels along the line from its cell (to the right as the page is held), for justified text
+// (decision 124). A glyph moved past the end of the grid is cut there.
+void pix_draw_glyph_shifted(uint8_t *fb, const Font *font, bool rotated, int col, int row, int dx, Glyph glyph,
+                            uint8_t value);
+
 // Where the grid of a font is on the page as the reader holds it (decision 075, for pictures): the
 // top left corner in the page coordinates of popup.h (256 x 192, or 192 x 256 when rotated), the
 // size of the grid in pixels, and the height of one row.

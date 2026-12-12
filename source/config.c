@@ -22,6 +22,7 @@ void config_set_defaults(Config *c) {
 	c->line_spacing = 1;     // decision 050
 	c->footer = FOOTER_BOTH; // decision 056
 	c->hyphenation = true;   // decision 093
+	c->justify = true;       // decision 124
 	c->vmargin = CONFIG_VMARGIN_DEFAULT; // 16 pixels, decision 062
 	snprintf(c->font, sizeof c->font, "%s", CONFIG_FONT_DEFAULT);
 }
@@ -81,6 +82,9 @@ static void apply(Config *c, const char *key, const char *value) {
 	} else if (strcmp(key, "hyphenation") == 0) {
 		if (strcmp(value, "1") == 0) c->hyphenation = true;
 		else if (strcmp(value, "0") == 0) c->hyphenation = false;
+	} else if (strcmp(key, "justify") == 0) {
+		if (strcmp(value, "1") == 0) c->justify = true;
+		else if (strcmp(value, "0") == 0) c->justify = false;
 	} else if (strcmp(key, "footer") == 0) {
 		if (strcmp(value, "both") == 0) c->footer = FOOTER_BOTH;
 		else if (strcmp(value, "page") == 0) c->footer = FOOTER_PAGE;
@@ -118,12 +122,12 @@ void config_parse(Config *c, const char *text) {
 
 int config_format(const Config *c, char *buf, size_t cap) {
 	int n = snprintf(buf, cap,
-	                 "screen_mode=%s\ntheme=%s\nfont=%s\nrotate=%d\nparagraph_gap=%d\nparagraph_indent=%d\nmargin=%d\nline_spacing=%d\nfooter=%s\nvert_margin=%d\nhyphenation=%d\n",
+	                 "screen_mode=%s\ntheme=%s\nfont=%s\nrotate=%d\nparagraph_gap=%d\nparagraph_indent=%d\nmargin=%d\nline_spacing=%d\nfooter=%s\nvert_margin=%d\nhyphenation=%d\njustify=%d\n",
 	                 c->display == DISPLAY_SINGLE ? "single" : "dual",
 	                 c->theme == THEME_DARK ? "dark" : c->theme == THEME_SEPIA ? "sepia" : "normal", c->font,
 	                 c->rotate ? 1 : 0, c->paragraph_gap, c->paragraph_indent, c->margin, c->line_spacing,
 	                 c->footer == FOOTER_PAGE ? "page" : c->footer == FOOTER_PERCENT ? "percent" : c->footer == FOOTER_NONE ? "none" : "both",
-	                 config_vmargin_px(c), c->hyphenation ? 1 : 0);
+	                 config_vmargin_px(c), c->hyphenation ? 1 : 0, c->justify ? 1 : 0);
 	return (n < 0 || (size_t)n >= cap) ? -1 : n;
 }
 

@@ -64,6 +64,12 @@ typedef struct {
 typedef struct {
 	Glyph glyph[LAYOUT_COLS_MAX]; // glyph codes (text.h), indent and centring included as spaces
 	uint8_t len;
+	// Justified text (decision 124). A line of a paragraph, a list item or a quote that ended because the next word
+	// did not fit may be set justified: its words spread to the right edge. Not the last line of a block, a line
+	// ended by a line break, a heading, a rule or a table row. `text_from` is the first glyph after the indent (and
+	// the dash of a list item), so the spaces of the indent do not grow.
+	bool justify;
+	uint8_t text_from;
 } LayoutLine;
 
 typedef struct {
@@ -83,5 +89,11 @@ PageStart layout_first_page(void);
 // per page. `cols` and `rows` are limited to LAYOUT_COLS_MAX and LAYOUT_ROWS_MAX.
 void layout_page(const uint8_t *buf, size_t len, PageStart start, int cols, int rows,
                  const LayoutStyle *style, Page *page);
+
+// Where the glyphs of a justified line go (decision 124). The room left at the end of a line of `cols` cells, each
+// `unit` pixels wide, is shared out between the spaces between its words, as evenly as whole pixels allow, so that the
+// last glyph ends at the right edge. shift[k] is how many pixels glyph k moves to the right. Returns false, and leaves
+// `shift` alone, when the line stays as it is: it is not to be justified, it has no space between words, or it is full.
+bool layout_justify(const LayoutLine *line, int cols, int unit, int16_t shift[LAYOUT_COLS_MAX]);
 
 #endif

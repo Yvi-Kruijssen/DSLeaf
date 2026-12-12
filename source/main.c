@@ -191,6 +191,7 @@ static bool open_book(const char *path) {
 		show_error(path, result);
 		return false;
 	}
+	reader.justify = config.justify; // only how the lines are drawn (decision 124)
 	toc_free(&toc);
 	toc_tried = false;
 	mark_cache_count = mark_cache_next = 0; // other layout, other book
@@ -285,7 +286,7 @@ static void show_preview(void) {
 	preview_build(&preview, cols, rows, dual_screen() ? 2 : 1, &style);
 	if (dual_screen()) hide_top_logo(); // the top screen shows the first page
 	render_set_view(&reading_font, config.rotate);
-	preview_draw(&preview, config.footer);
+	preview_draw(&preview, config.footer, config.justify);
 	current = SCREEN_PREVIEW;
 }
 
